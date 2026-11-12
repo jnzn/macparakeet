@@ -242,6 +242,14 @@ final class DictationFlowCoordinator {
     private var currentDictationInsertionStyle: DictationInsertionStyle = .sentence
     /// Ephemeral post-paste action from the text processing pipeline (e.g., simulate Return key).
     private var pendingPostPasteAction: KeyAction?
+    /// PDX: in Voice Return "Hold for review" mode, Escape means "paste, but
+    /// don't press Return". Keyed by flow generation so a flag can never leak
+    /// into the next take (every start increments the generation).
+    private var escapeNoSendGeneration: Int?
+    private var escapeNoSendPressedAt: ContinuousClock.Instant?
+    private var escapeNoSendTask: Task<Void, Never>?
+    /// A second Escape inside this window discards the take instead.
+    static let escapeNoSendDoubleTapWindow: Duration = .milliseconds(400)
     private var pendingInsertTimings: (operationID: String?, captureMs: Int?, transcribeMs: Int?)?
     /// Error from the most recent entitlements check failure, consumed by presentEntitlementsAlert effect.
     private var lastEntitlementsError: Error?
@@ -549,6 +557,7 @@ final class DictationFlowCoordinator {
     }
 
     func cancelDictation(reason: TelemetryDictationCancelReason = .ui) {
+        if reason == .escape, handleEscapeNoSend() { return }
         // Map telemetry reason to state machine cancel reason
         let flowReason: DictationFlowCancelReason = reason == .ui ? .ui : .escape
         stateMachine.undoCountdownSeconds = runtimePreferences.dictationUndoCountdown.seconds
@@ -568,7 +577,97 @@ final class DictationFlowCoordinator {
         sendEvent(.discardRequested(showReadyPill: showReadyPill))
     }
 
+    // MARK: - Escape = paste without Return (PDX)
+
+    /// True when every dictation auto-presses Return (Voice Return "Hold for
+    /// review" with at least one trigger phrase). Only then does Escape mean
+    /// "keep the text, skip Return"; otherwise Escape keeps its cancel meaning.
+    var escapePastesWithoutReturn: Bool {
+        runtimePreferences.voiceReturnMode == .hold
+            && !VoiceReturnTriggerPhrases.normalized(runtimePreferences.voiceReturnTriggers).isEmpty
+    }
+
+    /// Handles an Escape when auto-Return is on. Returns `true` when the
+    /// Escape was consumed as "paste without Return"; `false` means the caller
+    /// should run the normal cancel (a second Escape, or a state with nothing
+    /// worth keeping).
+    private func handleEscapeNoSend() -> Bool {
+        guard escapePastesWithoutReturn else { return false }
+        let gen = stateMachine.generation
+        if escapeNoSendGeneration == gen {
+            // Second Escape: throw the take away through the normal cancel path.
+            clearEscapeNoSend()
+            return false
+        }
+        switch stateMachine.state {
+        case .recording:
+            escapeNoSendGeneration = gen
+            escapeNoSendPressedAt = .now
+            // Stop capture through the existing cancel countdown so hotkey and
+            // audio teardown stay identical, then recover the take like Undo.
+            // The countdown must exist even if the user turned Undo off.
+            stateMachine.undoCountdownSeconds = runtimePreferences.dictationUndoCountdown.seconds ?? 5
+            sendEvent(.cancelRequested(reason: .escape))
+            guard stateMachine.state == .cancelCountdown else {
+                clearEscapeNoSend()
+                return true
+            }
+            escapeNoSendTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: Self.escapeNoSendDoubleTapWindow)
+                guard let self, !Task.isCancelled,
+                      self.stateMachine.state == .cancelCountdown,
+                      self.stateMachine.generation == gen
+                else { return }
+                self.escapeNoSendTask = nil
+                self.sendEvent(.undoRequested)
+            }
+            return true
+        case .processing:
+            // Already transcribing: just skip Return when it pastes.
+            escapeNoSendGeneration = gen
+            escapeNoSendPressedAt = .now
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func clearEscapeNoSend() {
+        escapeNoSendTask?.cancel()
+        escapeNoSendTask = nil
+        escapeNoSendGeneration = nil
+        escapeNoSendPressedAt = nil
+    }
+
+    /// Delivers a finished transcription. If Escape was just pressed to skip
+    /// Return, waits out the double-tap window first so a quick second Escape
+    /// can still discard the take before anything is pasted.
+    private func deliverTranscriptionCompleted(generation: Int) {
+        if escapeNoSendGeneration == generation, let pressedAt = escapeNoSendPressedAt {
+            let remaining = Self.escapeNoSendDoubleTapWindow - (ContinuousClock.now - pressedAt)
+            if remaining > .zero {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: remaining)
+                    // A discard in the meantime leaves the flow idle, where
+                    // the state machine ignores this event.
+                    self?.sendEvent(.transcriptionCompleted(generation: generation))
+                }
+                return
+            }
+        }
+        sendEvent(.transcriptionCompleted(generation: generation))
+    }
+
     func dismissOverlayIfError() {
+        // After the hotkey is released the gesture layer reports Escape as
+        // "idle"; while transcribing with auto-Return on it still means
+        // "skip Return" (first press) or "discard" (second press).
+        if stateMachine.state == .processing,
+           runtimePreferences.escapeCancelsDictation,
+           escapePastesWithoutReturn {
+            cancelDictation(reason: .escape)
+            return
+        }
         switch stateMachine.state {
         case .finishing(let outcome):
             switch outcome {
@@ -842,8 +941,14 @@ final class DictationFlowCoordinator {
             }
             let transcript = dictation.cleanTranscript ?? dictation.rawTranscript
             let insertionStyle = currentDictationInsertionStyle
-            let action = pendingPostPasteAction
+            // Escape in auto-Return mode keeps the text but skips the Return.
+            let skipReturn = escapeNoSendGeneration == gen
+            let action = skipReturn ? nil : pendingPostPasteAction
             pendingPostPasteAction = nil
+            if skipReturn {
+                dictationLog.notice("escape_no_send gen=\(gen) skipped post-paste action")
+                clearEscapeNoSend()
+            }
             let transcriptHasText = !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let appendsTrailingSpace = !(
                 dictation.processingMode.usesDeterministicPipeline
@@ -1473,7 +1578,7 @@ final class DictationFlowCoordinator {
                 let result = try await self.serviceSession.stopRecording(sessionID: sessionID)
                 guard !Task.isCancelled else { return }
                 self.consumeDictationResult(result)
-                self.sendEvent(.transcriptionCompleted(generation: generation))
+                self.deliverTranscriptionCompleted(generation: generation)
             } catch {
                 self.handleTranscriptionFailure(error, generation: generation, phase: "stop")
             }
@@ -1498,7 +1603,7 @@ final class DictationFlowCoordinator {
                 guard !Task.isCancelled else { return }
                 self.consumeDictationResult(result)
                 Telemetry.send(.dictationUndoUsed)
-                self.sendEvent(.transcriptionCompleted(generation: generation))
+                self.deliverTranscriptionCompleted(generation: generation)
             } catch {
                 self.handleTranscriptionFailure(error, generation: generation, phase: "undo")
             }

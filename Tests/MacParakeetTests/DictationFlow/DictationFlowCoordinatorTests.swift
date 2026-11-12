@@ -537,6 +537,114 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.cues.played, [.recordStart, .recordStop])
     }
 
+    // MARK: Escape = paste without Return (PDX)
+
+    func testAutoReturnModePressesReturnAfterNormalStop() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let pasted = await waitUntilAsync { await harness.clipboard.snapshot().pastedTexts.count == 1 }
+        XCTAssertTrue(pasted)
+        let actionAfterPaste = await harness.clipboard.snapshot().lastPostPasteAction
+        XCTAssertEqual(actionAfterPaste, .returnKey, "Baseline: hold mode auto-submits")
+    }
+
+    func testEscapeWhileRecordingInAutoReturnModePastesWithoutReturn() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        let pasted = await waitUntilAsync(timeoutMs: 3000) {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted, "Escape must keep the take in auto-Return mode")
+        let snapshot = await harness.clipboard.snapshot()
+        XCTAssertTrue(snapshot.lastPastedText?.lowercased().contains("hello there") == true, "\(String(describing: snapshot.lastPastedText))")
+        XCTAssertNil(snapshot.lastPostPasteAction, "Escape must skip the automatic Return")
+    }
+
+    func testDoubleEscapeWhileRecordingInAutoReturnModeDiscards() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        harness.coordinator.cancelDictation(reason: .escape)
+        let pasted = await waitUntilAsync(timeoutMs: 900) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted, "A quick second Escape throws the take away")
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+    }
+
+    func testEscapeWhileProcessingInAutoReturnModeSkipsReturn() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        await harness.stt.setTranscribeHook { try? await Task.sleep(for: .milliseconds(300)) }
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let processing = await waitUntil { harness.coordinator.flowStateForTesting == .processing }
+        XCTAssertTrue(processing)
+        // After key release the gesture layer reports Escape as "idle".
+        harness.coordinator.dismissOverlayIfError()
+
+        let pasted = await waitUntilAsync(timeoutMs: 3000) {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted)
+        let actionAfterPaste = await harness.clipboard.snapshot().lastPostPasteAction
+        XCTAssertNil(actionAfterPaste)
+    }
+
+    func testDoubleEscapeWhileProcessingInAutoReturnModeDiscards() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        await harness.stt.setTranscribeHook { try? await Task.sleep(for: .milliseconds(300)) }
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let processing = await waitUntil { harness.coordinator.flowStateForTesting == .processing }
+        XCTAssertTrue(processing)
+        harness.coordinator.dismissOverlayIfError()
+        harness.coordinator.dismissOverlayIfError()
+
+        let pasted = await waitUntilAsync(timeoutMs: 900) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+    }
+
+    func testEscapeWithoutAutoReturnStillCancels() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .cancelCountdown)
+        let pasted = await waitUntilAsync(timeoutMs: 700) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted, "Send mode keeps Escape as cancel")
+        harness.coordinator.cancelDictation(reason: .escape)
+    }
+
     func testCaptureCuesPairOnCancel() async throws {
         let harness = try await makeRecordingHarness(captureSoundsEnabled: true)
 
@@ -1042,7 +1150,8 @@ final class DictationFlowCoordinatorTests: XCTestCase {
     private func makeRecordingHarness(
         mutationArbiter: GUIMutationArbiter? = nil,
         captureSoundsEnabled: Bool = false,
-        preserveDiscarded: Bool = false
+        preserveDiscarded: Bool = false,
+        autoReturn: Bool = false
     ) async throws -> RecordingHarness {
         let dbManager = try DatabaseManager()
         let audio = MockAudioProcessor()
@@ -1051,11 +1160,19 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         await audio.configure(
             captureResult: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let repo = DictationRepository(dbQueue: dbManager.dbQueue)
+        var voiceReturnTriggers: (@Sendable () -> [String])?
+        var voiceReturnMode: (@Sendable () -> VoiceReturnMode)?
+        if autoReturn {
+            voiceReturnTriggers = { ["hold it"] }
+            voiceReturnMode = { VoiceReturnMode.hold }
+        }
         let service = DictationService(
             audioProcessor: audio,
             sttTranscriber: stt,
             dictationRepo: repo,
-            shouldPreserveDiscardedDictations: { preserveDiscarded }
+            shouldPreserveDiscardedDictations: { preserveDiscarded },
+            voiceReturnTriggers: voiceReturnTriggers,
+            voiceReturnMode: voiceReturnMode
         )
 
         let settingsDefaults = makeTestDefaults(prefix: "recording-settings")
@@ -1066,6 +1183,14 @@ final class DictationFlowCoordinatorTests: XCTestCase {
             captureSoundsEnabled,
             forKey: UserDefaultsAppRuntimePreferences.playDictationCaptureSoundsKey
         )
+        if autoReturn {
+            preferencesDefaults.set(true, forKey: UserDefaultsAppRuntimePreferences.voiceReturnEnabledKey)
+            preferencesDefaults.set(["hold it"], forKey: UserDefaultsAppRuntimePreferences.voiceReturnTriggersKey)
+            preferencesDefaults.set(
+                VoiceReturnMode.hold.rawValue,
+                forKey: UserDefaultsAppRuntimePreferences.voiceReturnModeKey
+            )
+        }
         let preferences = UserDefaultsAppRuntimePreferences(defaults: preferencesDefaults)
         let entitlements = EntitlementsService(
             config: LicensingConfig(checkoutURL: nil, expectedVariantID: nil),
