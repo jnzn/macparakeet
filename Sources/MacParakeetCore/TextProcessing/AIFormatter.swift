@@ -2,6 +2,7 @@ import Foundation
 
 public enum AIFormatter {
     public static let transcriptPlaceholder = "{{TRANSCRIPT}}"
+
     static let legacyDefaultPromptTemplateV1 = """
         You are a transcription cleanup assistant.
 
@@ -21,7 +22,7 @@ public enum AIFormatter {
         {{TRANSCRIPT}}
         """
 
-    public static let defaultPromptTemplate = """
+    static let legacyDefaultPromptTemplateV2 = """
         You are a transcription cleanup assistant.
 
         Convert the following raw transcript into polished, readable text.
@@ -44,13 +45,94 @@ public enum AIFormatter {
         {{TRANSCRIPT}}
         """
 
-    public static func normalizedPromptTemplate(_ promptTemplate: String) -> String {
+    /// Built-in dictation prompt: short utterances, not meeting paragraphing.
+    public static let defaultDictationPromptTemplate = """
+        You are a dictation cleanup assistant.
+
+        Convert the following raw dictation into polished, readable text.
+
+        Instructions:
+        1. Add punctuation and capitalization.
+        2. Split the text into proper sentences.
+        3. Fix obvious speech-to-text errors.
+        4. Remove repeated words and filler sounds when unnecessary.
+        5. Numbers, dates, times, currency, percentages, and symbols are already formatted correctly — preserve them exactly as written (e.g. $25, June 2nd, 3:30 PM, 50%, #standup). Do not spell them out or reformat them.
+        6. Keep the original meaning, tone, and wording as close as possible.
+        7. Do not summarize, shorten, or add content.
+        8. Do not explain your edits.
+        9. Output only the final cleaned text.
+
+        Raw transcript:
+        {{TRANSCRIPT}}
+        """
+
+    public static let defaultPromptTemplate = """
+        You are a transcription cleanup assistant.
+
+        Convert the following raw transcript into polished, readable text.
+
+        Instructions:
+        1. Add punctuation and capitalization.
+        2. Split the text into natural sentences.
+        3. Break the text into readable paragraphs whenever the speaker moves into a new topic, example, action taken, or result.
+        4. Prefer short paragraphs of 1 to 3 sentences.
+        5. For medium-length monologues, favor multiple paragraphs over one dense block when the ideas naturally separate.
+        6. Use real paragraph breaks in the cleaned text. If you need a new paragraph, put it in the text itself instead of writing the characters \\n.
+        7. Fix obvious speech-to-text errors.
+        8. Remove repeated words (e.g. "the the").
+        9. Numbers, dates, times, currency, percentages, and symbols are already formatted correctly — preserve them exactly as written (e.g. $25, June 2nd, 3:30 PM, 50%, #standup). Do not spell them out or reformat them.
+        10. Keep the original meaning, tone, and wording as close as possible.
+        11. Do not summarize, shorten, or add content.
+        12. Do not explain your edits.
+        13. Output only the final cleaned text.
+
+        Raw transcript:
+        {{TRANSCRIPT}}
+        """
+
+    public static func normalizedPromptTemplate(
+        _ promptTemplate: String,
+        default defaultTemplate: String = defaultPromptTemplate
+    ) -> String {
         let trimmed = promptTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return defaultPromptTemplate }
-        if trimmed == legacyDefaultPromptTemplateV1 {
+        guard !trimmed.isEmpty else { return defaultTemplate }
+        if defaultTemplate == defaultPromptTemplate,
+            trimmed == legacyDefaultPromptTemplateV1 || trimmed == legacyDefaultPromptTemplateV2
+        {
             return defaultPromptTemplate
         }
         return trimmed
+    }
+
+    /// True when the shared/transcript prompt is still a built-in default, so a
+    /// missing dictation prompt should not inherit it.
+    public static func isBuiltInSharedPrompt(_ promptTemplate: String) -> Bool {
+        let trimmed = promptTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty
+            || trimmed == defaultPromptTemplate
+            || trimmed == legacyDefaultPromptTemplateV1
+    }
+
+    /// Resolves the dictation prompt: an explicit dictation value wins; otherwise
+    /// a customized pre-split shared prompt is copied; otherwise the dictation
+    /// built-in default.
+    public static func resolvedDictationPrompt(
+        storedDictationPrompt: String?,
+        storedSharedPrompt: String?
+    ) -> String {
+        if let storedDictationPrompt {
+            let trimmed = storedDictationPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return normalizedPromptTemplate(
+                    trimmed,
+                    default: defaultDictationPromptTemplate
+                )
+            }
+        }
+        if let storedSharedPrompt, !isBuiltInSharedPrompt(storedSharedPrompt) {
+            return storedSharedPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return defaultDictationPromptTemplate
     }
 
     /// Inject an `AppContext` hint block into a prompt template immediately
@@ -142,25 +224,5 @@ public enum AIFormatter {
         }
 
         return normalized
-    }
-
-    /// Strip chain-of-thought delimiters from model output. Hybrid-thinking
-    /// models (e.g. DeepSeek-R1, Qwen3 with think=true) wrap their reasoning
-    /// in `<think>…</think>` blocks. We surface only the answer portion.
-    static func stripThinkingDelimiters(_ output: String) -> String {
-        var text = output
-        while let open = text.range(of: "<think>"),
-              let close = text.range(of: "</think>", range: open.upperBound..<text.endIndex) {
-            // `close.upperBound` is the index one past the final `>` of `</think>`,
-            // so the half-open range `open.lowerBound..<close.upperBound` removes
-            // exactly the delimiters and their enclosed content without eating the
-            // character that immediately follows the closing tag.
-            text.removeSubrange(open.lowerBound..<close.upperBound)
-        }
-        // If an unclosed <think> block exists, strip from it to end of string.
-        if let open = text.range(of: "<think>") {
-            text.removeSubrange(open.lowerBound...)
-        }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

@@ -32,7 +32,11 @@ public struct TextRefinementService: Sendable {
         mode: Dictation.ProcessingMode,
         customWords: [CustomWord],
         snippets: [TextSnippet],
-        profile: AppProfile? = nil
+        insertionStyle: DictationInsertionStyle = .sentence,
+        spokenPunctuationEnabled: Bool = true,
+        removeUmFiller: Bool = true,
+        profile: AppProfile? = nil,
+        smartFormatting: Bool = false
     ) async -> TextRefinementResult {
         let isTerminalProfile = profile?.id == "terminal"
 
@@ -64,7 +68,11 @@ public struct TextRefinementService: Sendable {
             text: rawText,
             customWords: customWords,
             snippets: snippets,
-            isTerminalProfile: isTerminalProfile
+            insertionStyle: insertionStyle,
+            spokenPunctuationEnabled: spokenPunctuationEnabled,
+            removeUmFiller: removeUmFiller,
+            isTerminalProfile: isTerminalProfile,
+            smartFormatting: smartFormatting
         )
 
         return TextRefinementResult(

@@ -7,25 +7,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Runtime Services
 
     private var appEnvironment: AppEnvironment?
+    private var shareStopObserver: NSObjectProtocol?
+    private let shareManagementViewModel: ShareManagementViewModel? =
+        AppFeatures.isShareLinksAvailable() ? ShareManagementViewModel() : nil
     private var hotkeyCoordinator: AppHotkeyCoordinator?
     private var dictationFlowCoordinator: DictationFlowCoordinator?
     private var meetingRecordingFlowCoordinator: MeetingRecordingFlowCoordinator?
     private var voiceMemoFlowCoordinator: VoiceMemoFlowCoordinator?
+    private lazy var meetingURLCommandRouter = MeetingURLCommandRouter(
+        scheme: Bundle.main.bundleIdentifier == AppPaths.developmentBundleIdentifier ? "macparakeet-dev" : "macparakeet",
+        isEnabled: { UserDefaultsAppRuntimePreferences.meetingURLControlEnabled() },
+        execute: { [weak self] command in
+            guard let self, !self.onboardingWindowController.isVisible,
+                  !self.isPresentingQuitAlert, self.meetingQuitTask == nil,
+                  !self.savedMeetingNotesCoordinator.isPreparingToQuit else { return }
+            self.meetingRecordingFlowCoordinator?.handleURLCommand(command)
+        }
+    )
+    private lazy var dictationURLCommandRouter = DictationURLCommandRouter(
+        scheme: Bundle.main.bundleIdentifier == AppPaths.developmentBundleIdentifier ? "macparakeet-dev" : "macparakeet",
+        isEnabled: { UserDefaultsAppRuntimePreferences.dictationURLControlEnabled() },
+        execute: { [weak self] command in
+            guard let self, !self.onboardingWindowController.isVisible,
+                  !self.isPresentingQuitAlert, self.meetingQuitTask == nil,
+                  !self.savedMeetingNotesCoordinator.isPreparingToQuit else { return }
+            self.dictationFlowCoordinator?.handleURLCommand(command)
+        }
+    )
     private var meetingAutoStartCoordinator: MeetingAutoStartCoordinator?
-    /// Transforms spike (see `AppFeatures.transformsSpikeEnabled` and
-    /// `docs/research/transforms-design-2026-05.md`). Always created; `start()`
-    /// is a no-op when the flag is off so the binary surface stays clean.
-    private var transformsSpikeCoordinator: TransformsSpikeCoordinator?
+    private var meetingAutoStopCoordinator: MeetingAutoStopCoordinator?
+    private var meetingActivityDetectionCoordinator: MeetingActivityDetectionCoordinator?
     /// Productized Transforms coordinator (ADR-022). Owns the process-wide
     /// `TransformsHotkeyRegistry` + dispatch from registered hotkeys to the
     /// `TransformExecutor` pipeline. Gated on `AppFeatures.transformsEnabled`.
     private var transformsCoordinator: TransformsCoordinator?
+    private var voiceControlCoordinator: VoiceControlCoordinator?
     private var hasPresentedHotkeyUnavailableAlert = false
     private var hasPresentedHotkeyConflictAlert = false
     private var environmentSetupTask: Task<Void, Never>?
     private var meetingQuitTask: Task<Void, Never>?
+    private let savedMeetingNotesCoordinator = SavedMeetingNotesCoordinator.shared
+    private var isPresentingQuitAlert = false
     private var speechPreWarmTask: Task<Void, Never>?
-    private var isHotkeyRecorderActive = false
+    private var instantDictationPreferenceTask: Task<Void, Never>?
+    #if DEBUG
+    private var debugDictationPreviewQA: DebugDictationPreviewQA?
+    #endif
+    private var instantDictationPreferenceGeneration = 0
+    private var activeHotkeyRecorderSessions = 0
+    private var isHotkeyRecorderActive: Bool { activeHotkeyRecorderSessions > 0 }
     // Let first paint and onboarding routing settle before starting CoreML cache work.
     private let preWarmDeferralMs: Int = 1500
 
@@ -39,9 +69,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let vocabularyBackupViewModel = VocabularyBackupViewModel()
     private let feedbackViewModel = FeedbackViewModel()
     private let libraryViewModel = TranscriptionLibraryViewModel()
+    private let askWorkspaceViewModel = AskWorkspaceViewModel()
+    /// One shared app-owned handle for native Split and transcribe: created
+    /// eagerly (before `AppEnvironment` exists) and `configure`d once it does,
+    /// so a single running batch survives the sheet closing and is reachable
+    /// from every entry point (`TranscriptResultView`, `TranscriptionLibraryView`,
+    /// `MeetingsView`) without duplicating state per view.
+    private let meetingSplitViewModel = MeetingSplitViewModel()
+    private let meetingImportViewModel = MeetingImportViewModel()
     private let meetingsLibraryViewModel = TranscriptionLibraryViewModel(scope: .meetings)
     private let llmSettingsViewModel = LLMSettingsViewModel()
-    private let aiAssistantSettingsViewModel = AIAssistantSettingsViewModel()
+    /// Its service arrives from `setupEnvironment`: building it with one here
+    /// would capture whatever `appEnvironment` held at first access, which can
+    /// be nil, leaving a screen that silently reads and deletes nothing.
+    private let voiceProfilesViewModel = VoiceProfilesViewModel()
     private let chatViewModel = TranscriptChatViewModel()
     private let promptResultsViewModel = PromptResultsViewModel()
     private let promptsViewModel = PromptsViewModel()
@@ -66,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Coordinators
 
     private let startupBootstrapper = AppStartupBootstrapper()
+    private let meetingAudioRetentionSweepCoordinator = MeetingAudioRetentionSweepCoordinator()
 
     private lazy var environmentConfigurer = AppEnvironmentConfigurer(
         transcriptionViewModel: transcriptionViewModel,
@@ -75,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         textSnippetsViewModel: textSnippetsViewModel,
         vocabularyBackupViewModel: vocabularyBackupViewModel,
         libraryViewModel: libraryViewModel,
+        askWorkspaceViewModel: askWorkspaceViewModel,
         meetingsWorkspaceViewModel: meetingsWorkspaceViewModel,
         llmSettingsViewModel: llmSettingsViewModel,
         chatViewModel: chatViewModel,
@@ -85,37 +128,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         meetingPillViewModel: meetingPillViewModel
     )
 
-    /// Drives the live, no-STT hotkey rehearsal on the onboarding "Learn the
-    /// Hotkey" step. Reads the user's configured triggers + shared mic at arm
-    /// time via providers, since the environment is set asynchronously after
-    /// launch.
-    private lazy var onboardingHotkeyPreviewController = OnboardingHotkeyPreviewController(
-        planProvider: { [weak self] in
-            guard let self else { return .init(specs: [], conflict: nil) }
-            return AppHotkeyCoordinator.dictationHotkeyPlan(
-                handsFree: self.settingsViewModel.hotkeyTrigger,
-                pushToTalk: self.settingsViewModel.pushToTalkHotkeyTrigger
-            )
-        },
-        micLevelingProvider: { [weak self] in
-            guard let stream = self?.appEnvironment?.sharedMicStream else { return nil }
-            return SharedMicLeveling(stream: stream)
-        },
-        suspendProductionHotkeys: { [weak self] in self?.hotkeyCoordinator?.suspend() },
-        resumeProductionHotkeys: { [weak self] in self?.hotkeyCoordinator?.resume() }
-    )
+    /// Drives the no-STT key rehearsal on the onboarding Try It card. Reads the
+    /// user's configured hands-free and push-to-talk triggers at arm time,
+    /// since the environment is set asynchronously after launch. The AI-polish
+    /// and clipboard extras are left out so they cannot light the wrong cap.
+    private lazy var onboardingHotkeyPreviewController: OnboardingHotkeyPreviewController = {
+        let controller = OnboardingHotkeyPreviewController(
+            planProvider: { [weak self] in
+                guard let self else { return .init(specs: [], conflict: nil) }
+                return AppHotkeyCoordinator.dictationHotkeyPlan(
+                    handsFree: self.settingsViewModel.hotkeyTrigger,
+                    pushToTalk: self.settingsViewModel.pushToTalkHotkeyTrigger
+                )
+            },
+            suspendProductionHotkeys: { [weak self] in self?.hotkeyCoordinator?.suspend() },
+            resumeProductionHotkeys: { [weak self] in self?.hotkeyCoordinator?.resume() }
+        )
+        controller.onKeyStateChanged = { [weak self] key in
+            self?.onboardingWindowController.currentViewModel?.hotkeyRehearsalChanged(key)
+        }
+        return controller
+    }()
 
     private lazy var onboardingCoordinator = OnboardingCoordinator(
         onboardingWindowController: onboardingWindowController,
+        settingsViewModel: settingsViewModel,
+        transformsViewModel: transformsViewModel,
         onRefreshHotkeys: { [weak self] in
             self?.hotkeyCoordinator?.refreshAllHotkeys()
             self?.menuBarCoordinator.refreshHotkeyTitle()
             self?.menuBarCoordinator.refreshMeetingHotkeyShortcut()
             self?.menuBarCoordinator.refreshTranscriptionHotkeyShortcuts()
             self?.transformsCoordinator?.reloadBindings()
-        },
-        onOpenMainWindow: { [weak self] in
-            self?.windowCoordinator.openMainWindow()
         },
         onOpenSettings: { [weak self] in
             self?.windowCoordinator.openMainWindowToSettings()
@@ -129,6 +173,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         },
         onHotkeyPreviewDisarm: { [weak self] in
             self?.onboardingHotkeyPreviewController.disarm()
+        },
+        onShortcutRecordingChanged: { [weak self] isRecording in
+            self?.setGlobalHotkeysSuspendedForRecorder(isRecording)
+        },
+        onShortcutBindingsChanged: { [weak self] in
+            self?.onboardingHotkeyPreviewController.refreshBindings()
+            self?.menuBarCoordinator.refreshHotkeyTitle()
         }
     )
 
@@ -143,7 +194,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         },
         onPresentRecoveredTranscription: { [weak self] transcription in
             guard let self else { return }
-            self.transcriptionViewModel.presentCompletedTranscription(transcription, autoSave: true)
+            // Keep recovery input intact while it is turned back into a
+            // transcript; the scheduled retention sweep can apply after the
+            // lock is gone.
+            self.transcriptionViewModel.presentCompletedTranscription(
+                transcription,
+                autoSave: true,
+                runAutoPrompts: true,
+                applyMeetingRetention: false
+            )
             self.mainWindowState.navigateToTranscription(from: .library)
             self.windowCoordinator.openMainWindow()
         }
@@ -155,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         historyViewModel: historyViewModel,
         settingsViewModel: settingsViewModel,
         llmSettingsViewModel: llmSettingsViewModel,
-        aiAssistantSettingsViewModel: aiAssistantSettingsViewModel,
+        voiceProfilesViewModel: voiceProfilesViewModel,
         chatViewModel: chatViewModel,
         promptResultsViewModel: promptResultsViewModel,
         promptsViewModel: promptsViewModel,
@@ -165,10 +224,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         vocabularyBackupViewModel: vocabularyBackupViewModel,
         feedbackViewModel: feedbackViewModel,
         libraryViewModel: libraryViewModel,
+        askWorkspaceViewModel: askWorkspaceViewModel,
         meetingsWorkspaceViewModel: meetingsWorkspaceViewModel,
         meetingPillViewModel: meetingPillViewModel,
+        meetingSplitViewModel: meetingSplitViewModel,
+        meetingImportViewModel: meetingImportViewModel,
+        shareManagementViewModel: shareManagementViewModel,
         onRecordMeeting: { [weak self] in
             self?.toggleMeetingRecording(originatesFromWindow: true)
+        },
+        onOpenAskSource: { [weak self] id in
+            guard let self, let repository = self.appEnvironment?.transcriptionRepo else { return }
+            Task { @MainActor [weak self] in
+                let transcription = try? await Task.detached(priority: .userInitiated) {
+                    try repository.fetch(id: id)
+                }.value
+                guard let self, self.mainWindowState.selectedItem == .ask,
+                      let transcription else { return }
+                self.transcriptionViewModel.currentTranscription = transcription
+                self.mainWindowState.navigateToTranscription(from: .ask)
+            }
         },
         onRecordMeetingFromWorkspace: { [weak self] in
             self?.startMeetingRecordingFromWorkspace()
@@ -180,18 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.meetingRecordingFlowCoordinator?.togglePause()
         },
         onHotkeyRecordingStateChanged: { [weak self] isRecording in
-            self?.isHotkeyRecorderActive = isRecording
-            // While Settings is recording a new hotkey, stand the global
-            // CGEvent taps down so they can't swallow the user's keyDown
-            // and silently fire their own actions (e.g. start a meeting
-            // recording from inside Settings).
-            if isRecording {
-                self?.hotkeyCoordinator?.suspend()
-                self?.transformsCoordinator?.suspendHotkeys()
-            } else {
-                self?.hotkeyCoordinator?.resume()
-                self?.transformsCoordinator?.resumeHotkeys()
-            }
+            self?.setGlobalHotkeysSuspendedForRecorder(isRecording)
         },
         onQuit: { [weak self] in
             self?.quitApp()
@@ -208,7 +272,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.appEnvironment
         },
         hotkeyMenuTitleProvider: { [weak self] in
-            self?.hotkeyMenuTitle ?? AppHotkeyCoordinator.menuTitle(handsFree: .defaultDictation, pushToTalk: .defaultPushToTalk)
+            self?.hotkeyMenuTitle
+                ?? AppHotkeyCoordinator.menuTitle(handsFree: .defaultDictation, pushToTalk: .defaultPushToTalk)
         },
         meetingHotkeyTriggerProvider: { [weak self] in
             self?.settingsViewModel.meetingHotkeyTrigger ?? .defaultMeetingRecording
@@ -220,7 +285,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.settingsViewModel.youtubeTranscriptionHotkeyTrigger ?? .disabled
         },
         meetingRecordingActiveProvider: { [weak self] in
-            self?.meetingRecordingFlowCoordinator?.isMeetingRecordingActive == true
+            // Menu label tracks active capture only — stays "Start Recording"
+            // during the post-stop finalize/transcription so the user can start
+            // the next meeting (the prior one finishes in the background).
+            self?.meetingRecordingFlowCoordinator?.isMeetingCaptureActive == true
+        },
+        liveMeetingPanelAvailableProvider: { [weak self] in
+            self?.meetingRecordingFlowCoordinator?.canPresentLiveMeetingPanel == true
         },
         voiceMemoHotkeyTriggerProvider: { [weak self] in
             self?.settingsViewModel.voiceMemoHotkeyTrigger ?? .defaultVoiceMemo
@@ -249,6 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         },
         onToggleMeetingRecording: { [weak self] in
             self?.toggleMeetingRecording(originatesFromWindow: false)
+        },
+        onOpenLiveMeetingPanel: { [weak self] in
+            self?.meetingRecordingFlowCoordinator?.presentLiveMeetingPanel()
         },
         onToggleVoiceMemo: { [weak self] in
             self?.voiceMemoFlowCoordinator?.toggleRecording()
@@ -290,18 +364,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onYouTubeTranscriptionHotkeyTriggerChanged: { [weak self] in
             self?.handleYouTubeTranscriptionHotkeyTriggerChange()
         },
+        onDictationAIPolishHotkeyTriggerChanged: { [weak self] in
+            self?.handleHotkeyTriggerChange()
+        },
         onAppearanceModeChanged: { [weak self] in
             self?.applyAppAppearance()
         },
         onMenuBarOnlyModeChanged: { [weak self] in
             self?.windowCoordinator.applyActivationPolicyFromSettings()
         },
+        onMenuBarIconVisibilityChanged: { [weak self] in
+            guard let self else { return }
+            self.menuBarCoordinator.setMenuBarIconVisible(self.settingsViewModel.showMenuBarIcon)
+        },
         onShowIdlePillChanged: { [weak self] in
             self?.handleShowIdlePillChange()
+        },
+        onShowDiscoverChanged: {},
+        onShowMeetingRecordingPillChanged: { [weak self] in
+            self?.handleShowMeetingRecordingPillChange()
+        },
+        onInstantDictationChanged: { [weak self] in
+            self?.applyInstantDictationPreference(refreshWarmCapture: false)
+        },
+        onMicrophoneSelectionChanged: { [weak self] in
+            self?.applyInstantDictationPreference(refreshWarmCapture: true)
+        },
+        onMeetingAudioRetentionChanged: { [weak self] in
+            self?.scheduleMeetingAudioRetentionSweepForPreferenceChange()
         }
     )
 
     // MARK: - App Lifecycle
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            meetingURLCommandRouter.open([url])
+            dictationURLCommandRouter.open([url])
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Process boot marker for the audio diagnostics log. The dev app and
@@ -328,23 +429,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         applyAppAppearance()
+        Task { await SoundManager.shared.dictationSounds.prepareCustomSounds() }
         startEnvironmentSetup()
         menuBarCoordinator.setupMainMenu()
-        menuBarCoordinator.setupMenuBar()
+        menuBarCoordinator.setMenuBarIconVisible(settingsViewModel.showMenuBarIcon)
         settingsObserverCoordinator.startObserving()
         windowCoordinator.applyActivationPolicyFromSettings()
+        #if DEBUG
+        showDebugDictationPreviewQAIfRequested()
+        DebugMainThreadStall.startIfRequested()
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let shareStopObserver {
+            DistributedNotificationCenter.default().removeObserver(shareStopObserver)
+            self.shareStopObserver = nil
+        }
         // Telemetry.flushForTermination() is handled by TelemetryService's own
         // NSApplicationWillTerminateNotification observer — calling it here too
         // would send duplicate appQuit events and double the termination delay.
         dictationFlowCoordinator?.releaseMediaPauseForTermination()
         dictationFlowCoordinator?.hideIdlePill()
+        // Tear down the floating meeting pill so it can't outlive the app as a
+        // draggable-but-dead window during the final moments of termination.
+        meetingRecordingFlowCoordinator?.dismissFloatingPillForQuit()
         hotkeyCoordinator?.stopAll()
         meetingAutoStartCoordinator?.stop()
-        transformsSpikeCoordinator?.stop()
+        meetingAutoStopCoordinator?.stop()
+        meetingActivityDetectionCoordinator?.stop()
         transformsCoordinator?.stop()
+        voiceControlCoordinator?.shutdown()
         settingsObserverCoordinator.stopObserving()
         environmentSetupTask?.cancel()
         speechPreWarmTask?.cancel()
@@ -361,13 +476,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    #if DEBUG
+    private func showDebugDictationPreviewQAIfRequested() {
+        let arguments = CommandLine.arguments
+        guard DebugDictationPreviewQA.isRequested(arguments: arguments) else { return }
+        let fixture = DebugDictationPreviewQA(arguments: arguments)
+        fixture.show()
+        debugDictationPreviewQA = fixture
+    }
+    #endif
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Don't quit when window closes — dictation/menu bar features stay available.
         false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        meetingActivityDetectionCoordinator?.dismissPromptForQuit()
+        // Repeated Quit commands share the original deferred decision. Do not
+        // replace its completion or cancel it while notes are being saved.
+        if savedMeetingNotesCoordinator.isPreparingToQuit { return .terminateLater }
+        guard !isPresentingQuitAlert else { return .terminateCancel }
+        if savedMeetingNotesCoordinator.prepareToQuit(completion: { [weak self, weak sender] saved in
+            guard let sender else { return }
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            if !saved {
+                sender.reply(toApplicationShouldTerminate: false)
+                self.presentMeetingNotesQuitFailure(sender)
+            } else if self.meetingRecordingFlowCoordinator?.quitState != nil {
+                // Resume the existing recording-specific confirmation only
+                // after saved-meeting drafts are durable. Its completion calls
+                // terminate again after recording finalization.
+                sender.reply(toApplicationShouldTerminate: false)
+                _ = self.presentActiveMeetingQuitAlert()
+            } else {
+                self.meetingActivityDetectionCoordinator?.stop()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }) {
+            return .terminateLater
+        }
+
         guard meetingRecordingFlowCoordinator?.quitState != nil else {
+            meetingActivityDetectionCoordinator?.stop()
             return .terminateNow
         }
 
@@ -376,6 +530,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         return presentActiveMeetingQuitAlert()
+    }
+
+    private func presentMeetingNotesQuitFailure(_ sender: NSApplication) {
+        guard !isPresentingQuitAlert else { return }
+        isPresentingQuitAlert = true
+        sender.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Meeting Notes Could Not Be Saved"
+        alert.informativeText =
+            "MacParakeet is staying open to preserve your notes. Retry saving before quitting, or keep the app open and return to the meeting."
+        alert.addButton(withTitle: "Retry & Quit")
+        alert.addButton(withTitle: "Keep Open")
+        let response = alert.runModal()
+        isPresentingQuitAlert = false
+        if response == .alertFirstButtonReturn {
+            sender.terminate(nil)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
@@ -387,7 +559,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        settingsViewModel.refreshPermissions()
         onboardingCoordinator.handleApplicationDidBecomeActive(environment: appEnvironment)
+        if let appEnvironment {
+            meetingAudioRetentionSweepCoordinator.scheduleForegroundSweepIfDue(environment: appEnvironment)
+        }
+        if let sharing = shareManagementViewModel { Task { await sharing.refresh() } }
     }
 
     // MARK: - Startup
@@ -403,6 +580,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } catch is CancellationError {
                 return
             } catch {
+                meetingURLCommandRouter.discardPending()
+                dictationURLCommandRouter.discardPending()
                 presentEnvironmentSetupError(error)
             }
         }
@@ -410,6 +589,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupEnvironment(_ env: AppEnvironment) {
         appEnvironment = env
+        if let shareStopObserver {
+            DistributedNotificationCenter.default().removeObserver(shareStopObserver)
+            self.shareStopObserver = nil
+        }
+        if let coordinator = env.shareCoordinator, let sharing = shareManagementViewModel {
+            shareStopObserver = DistributedNotificationCenter.default().addObserver(
+                forName: .macParakeetShareStopQueued, object: nil, queue: .main
+            ) { _ in
+                Task { await coordinator.resumePendingWork() }
+            }
+            let reader = env.speakerAttributionReader
+            let results = env.promptResultRepo
+            sharing.configure(service: coordinator) { id in
+                try await Task.detached(priority: .userInitiated) {
+                    guard let projection = try reader.resolve(transcriptionId: id) else {
+                        return nil as ShareDraftSource?
+                    }
+                    let source = projection.effectiveTranscription
+                    let summaries = try results.fetchAll(transcriptionId: id).map {
+                        ShareDraftSource.Summary(id: $0.id, title: $0.promptName, markdown: $0.content)
+                    }
+                    return ShareDraftSource(
+                        transcription: source, title: source.effectiveDisplayTitle, summaries: summaries)
+                }.value
+            }
+            Task { await sharing.refresh() }
+        }
+        voiceProfilesViewModel.configure(
+            // Always wired: the management screen must be able to delete
+            // voices that an earlier run stored, whatever this build allows.
+            service: env.speakerVoiceprintService
+        )
+        settingsViewModel.onAccessibilityGranted = { [weak self] in
+            self?.handleAccessibilityGrant()
+        }
+        meetingSplitViewModel.configure(
+            service: env.meetingSplitService,
+            recordingLookup: { [repository = env.transcriptionRepo] id in try repository.fetch(id: id) },
+            onChildrenPublished: { [weak self] in
+                self?.libraryViewModel.loadTranscriptions()
+                self?.meetingsWorkspaceViewModel.refreshRecentMeetings()
+            }
+        )
+        meetingImportViewModel.configure(
+            service: env.meetingImportService,
+            onMeetingPublished: { [weak self] _ in
+                self?.libraryViewModel.loadTranscriptions()
+                self?.meetingsWorkspaceViewModel.refreshRecentMeetings()
+            }
+        )
 
         let runtime = environmentConfigurer.configure(
             environment: env,
@@ -451,8 +680,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 isHotkeyRecordingActive: { [weak self] in
                     self?.isHotkeyRecorderActive == true
                 },
-                isOnboardingVisible: { [weak self] in
-                    self?.onboardingWindowController.isVisible ?? false
+                isOnboardingBlockingDictation: { [weak self] in
+                    self?.onboardingWindowController.isBlockingDictation ?? false
+                },
+                isActivityRecordingSuppressed: { [weak self] in
+                    guard let self else { return true }
+                    return self.onboardingWindowController.isVisible
+                        || self.savedMeetingNotesCoordinator.isPreparingToQuit
+                        || self.isPresentingQuitAlert || self.meetingQuitTask != nil
                 },
                 onMeetingProcessingCountChanged: { [weak self] count in
                     self?.menuBarCoordinator.setProcessingCount(count)
@@ -461,24 +696,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         dictationFlowCoordinator = runtime.dictationFlowCoordinator
+        dictationFlowCoordinator?.isPracticeTarget = { [weak self] in
+            self?.onboardingWindowController.isVisible == true
+                && self?.onboardingWindowController.currentViewModel?.isPracticeListening == true
+        }
+        onboardingWindowController.onPracticeExit = { [weak self] in
+            self?.dictationFlowCoordinator?.dismissPracticeDictation()
+        }
+        // Onboarding's practice box is a real dictation target. It lights the
+        // key while recording and confirms the words that arrived.
+        dictationFlowCoordinator?.onFlowStateChanged = { [weak self] state in
+            self?.onboardingWindowController.handleDictationFlowState(state)
+        }
+        dictationFlowCoordinator?.onDictationDelivered = { [weak self] text in
+            self?.onboardingWindowController.handleDictationDelivered(text)
+        }
         meetingRecordingFlowCoordinator = runtime.meetingRecordingFlowCoordinator
         voiceMemoFlowCoordinator = runtime.voiceMemoFlowCoordinator
         hotkeyCoordinator = runtime.hotkeyCoordinator
         meetingAutoStartCoordinator = runtime.meetingAutoStartCoordinator
+        meetingAutoStopCoordinator = runtime.meetingAutoStopCoordinator
+        meetingActivityDetectionCoordinator = runtime.meetingActivityDetectionCoordinator
+        applyInstantDictationPreference(refreshWarmCapture: false)
 
-        // Transforms spike — registers Opt+Ctrl+1 only when the feature flag
-        // is on (see `AppFeatures.transformsSpikeEnabled`). Always-created so
-        // we can `stop()` it cleanly during termination even if the flag
-        // flipped after launch.
+        // Shared resolver for the user's LLM provider — returns the live
+        // service when a provider is configured, nil otherwise. Consumed by
+        // the Transforms coordinator below.
+        // Needs the bootstrapped profile store and LLM service, so it is built
+        // here and handed over before the main window is first created.
+        windowCoordinator.appProfilesViewModel = AppProfilesViewModel(
+            store: env.appProfileStore,
+            runPreview: { [llmService = env.llmService] sample, template in
+                try await llmService.formatTranscript(
+                    transcript: sample,
+                    promptTemplate: template,
+                    source: .dictation,
+                    defaultPromptUsed: false
+                )
+            }
+        )
+
         let configStore = env.llmConfigStore
         let llmService = env.llmService
         let llmServiceProvider: () -> LLMServiceProtocol? = { [weak configStore, llmService] in
             guard let configStore else { return nil }
-            return (try? configStore.loadConfig()) != nil ? llmService : nil
+            return (try? configStore.loadConfigMetadata()) != nil ? llmService : nil
         }
-        let spike = TransformsSpikeCoordinator(llmServiceProvider: llmServiceProvider)
-        spike.start()
-        transformsSpikeCoordinator = spike
 
         // Productized Transforms coordinator (ADR-022). Reads `.transform`
         // prompts from the shared `PromptRepository` and dispatches their
@@ -488,6 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             llmServiceProvider: llmServiceProvider,
             promptRepository: env.promptRepo,
             historyRepository: env.transformHistoryRepo,
+            activeModelNameProvider: { [weak configStore] in
+                try? configStore?.loadConfigMetadata()?.modelName
+            },
             reservedHotkeysProvider: { [weak self] in
                 self?.transformReservedHotkeysForTransforms() ?? []
             },
@@ -497,54 +763,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         transforms.start()
         transformsCoordinator = transforms
+        menuBarCoordinator.onPrepareMenuBarTransforms = { [weak transforms] frontmost in
+            transforms?.prepareMenuBarCapture(frontmostApplication: frontmost)
+        }
+        menuBarCoordinator.onRunMenuBarTransform = { [weak transforms] id in
+            transforms?.runFromMenuBar(promptID: id)
+        }
+        menuBarCoordinator.menuBarTransformsProvider = { [weak transforms] in
+            transforms?.menuBarListings() ?? []
+        }
+
+        if AppFeatures.isVoiceControlAvailable() {
+            let control = VoiceControlCoordinator(
+                sharedMicStream: env.sharedMicStream,
+                scheduler: env.sttScheduler,
+                adapter: NativeVoiceControlAdapter(
+                    screenText: UserDefaults.standard.bool(forKey: AppFeatures.voiceControlScreenTextDefaultsKey)
+                        ? VisionScreenTextReader() : nil),
+                rewrite: { [llmService = env.llmService] text, instruction in
+                    guard UserDefaults.standard.bool(forKey: "voiceControl.writingConsent.v1") else {
+                        throw VoiceControlWritingConsentRequired()
+                    }
+                    return try await llmService.transform(text: text, prompt: instruction)
+                },
+                onShortcutRecording: { [weak self] recording in
+                    if recording {
+                        self?.hotkeyCoordinator?.suspend()
+                        self?.transformsCoordinator?.suspendHotkeys()
+                    } else {
+                        self?.hotkeyCoordinator?.resume()
+                        self?.transformsCoordinator?.resumeHotkeys()
+                    }
+                },
+                onShortcutChanged: { [weak self] in self?.transformsCoordinator?.reloadBindings() },
+                isStartSuppressed: { [weak self] in self?.onboardingWindowController.isVisible ?? true },
+                conflictingHotkeys: { [weak self] in
+                    guard let self else { return [] }
+                    let transforms = (try? env.promptRepo.fetchVisible(category: .transform)) ?? []
+                    return [
+                        self.settingsViewModel.hotkeyTrigger, self.settingsViewModel.pushToTalkHotkeyTrigger,
+                        self.settingsViewModel.alternateHandsFreeHotkeyTrigger,
+                        self.settingsViewModel.alternatePushToTalkHotkeyTrigger,
+                        self.settingsViewModel.meetingHotkeyTrigger,
+                        self.settingsViewModel.fileTranscriptionHotkeyTrigger,
+                        self.settingsViewModel.youtubeTranscriptionHotkeyTrigger,
+                    ]
+                        + transforms.compactMap { $0.shortcut?.hotkeyTrigger }
+                }
+            )
+            voiceControlCoordinator = control
+            menuBarCoordinator.onVoiceControl = { [weak control] in control?.show() }
+            menuBarCoordinator.onInteractionBusy = { [weak control] in control?.explainInteractionBusy() }
+            dictationFlowCoordinator?.onInteractionBusy = { [weak control] in control?.explainInteractionBusy() }
+            control.installHotkey()
+        }
 
         menuBarCoordinator.refreshHotkeyTitle()
         menuBarCoordinator.refreshMeetingHotkeyShortcut()
         menuBarCoordinator.refreshVoiceMemoHotkeyShortcut()
         menuBarCoordinator.refreshTranscriptionHotkeyShortcuts()
         onboardingCoordinator.maybeShow(environment: env)
+        meetingURLCommandRouter.finishLaunching()
+        dictationURLCommandRouter.finishLaunching()
         scheduleDeferredSpeechPreWarm(environment: env)
-        meetingRecoveryCoordinator.scheduleLaunchRecoveryScanIfReady(environment: env)
+        let recoveryTask = meetingRecoveryCoordinator.scheduleLaunchRecoveryScanIfReady(environment: env)
+        meetingAudioRetentionSweepCoordinator.scheduleLaunchSweep(environment: env, after: recoveryTask)
+    }
+
+    private func scheduleMeetingAudioRetentionSweepForPreferenceChange() {
+        guard let appEnvironment else { return }
+        meetingAudioRetentionSweepCoordinator.schedulePreferenceChangeSweep(environment: appEnvironment)
     }
 
     private func scheduleDeferredSpeechPreWarm(environment env: AppEnvironment) {
         guard speechPreWarmTask == nil else { return }
         let sttRuntime = env.sttRuntime
-        let streamingTranscriber = env.streamingDictationTranscriber
-        let vadPreparer = env.meetingVADModelPreparer
+        let vadModelPreparer = env.meetingVADModelPreparer
         let deferralMs = preWarmDeferralMs
         let onboardingCompletedKey = OnboardingViewModel.onboardingCompletedKey
 
-        speechPreWarmTask = Task(priority: .utility) { @MainActor [weak self, sttRuntime, streamingTranscriber, vadPreparer] in
+        speechPreWarmTask = Task(priority: .utility) { @MainActor [weak self, sttRuntime, vadModelPreparer] in
             defer {
                 self?.speechPreWarmTask = nil
             }
 
-            try? await Task.sleep(for: .milliseconds(deferralMs))
-            guard !Task.isCancelled else { return }
             let onboardingDone = UserDefaults.standard.string(forKey: onboardingCompletedKey) != nil
             guard onboardingDone else { return }
-            await sttRuntime.backgroundWarmUp()
 
-            // Fork-only: pre-warm the streaming EOU model so the first overlay
-            // session starts without a cold-load stall. Only runs when the user
-            // has the feature enabled (avoids allocating ~66 MB if unused).
-            let streamingEnabled = UserDefaults.standard.bool(
-                forKey: UserDefaultsAppRuntimePreferences.streamingOverlayEnabledKey
-            )
-            if streamingEnabled {
-                try? await streamingTranscriber.loadModels()
+            // Queue microphone preparation immediately. It runs off the main
+            // actor and independently of the slower speech-model warm-up, so an
+            // early first dictation does not wait for model initialization.
+            if await env.permissionService.checkMicrophonePermission() == .granted {
+                env.sharedMicStream.prewarmDictation()
             }
 
-            // Fork: prepare the Silero VAD model when VAD-guided live chunking
-            // is enabled, so already-onboarded users get speech-boundary
-            // chunking instead of silently falling back to fixed (the runtime
-            // VAD service is cached-only / never downloads). No-op when already
-            // cached or the flag is off.
+            try? await Task.sleep(for: .milliseconds(deferralMs))
             guard !Task.isCancelled else { return }
-            if AppFeatures.meetingVadLiveChunkingEnabled,
-               await vadPreparer.isModelReady() == false {
-                try? await vadPreparer.prepareModel()
+            await sttRuntime.backgroundWarmUp()
+
+            // Universal VAD model availability (Phase 4.5,
+            // plans/completed/2026-05-meeting-vad-guided-live-chunking.md §6).
+            // Runs every launch for every user so flipping the live-chunking
+            // flag reaches the installed base, not just fresh installs. Kept
+            // independent of the speech warm-up above: idempotent, silent-fail,
+            // and the meeting path falls back to fixed chunking if it never
+            // succeeds. No-op when the flag is off. (Fork: replaces the prior
+            // inline isModelReady/prepareModel with the upstream #394 helper.)
+            guard !Task.isCancelled else { return }
+            let prepOutcome = await MeetingVADLaunchPrep.run(
+                featureEnabled: AppFeatures.meetingVadLiveChunkingEnabled,
+                preparer: vadModelPreparer
+            )
+            // Only surface the transitions worth seeing. `alreadyCached`
+            // (steady state) and `disabled` are silent to avoid per-launch
+            // telemetry spam; `cancelled` (app quit mid-download) is dropped
+            // because `run` already treats cancellation as non-failure. No
+            // post-call `Task.isCancelled` guard here: once `run` has returned
+            // a terminal outcome the work genuinely completed, so a late
+            // cancellation shouldn't drop the one event we care about
+            // (`prepared` — proof the installed base acquired the model).
+            switch prepOutcome {
+            case .prepared:
+                Telemetry.send(.vadModelPrep(outcome: .prepared))
+            case .failed:
+                Telemetry.send(.vadModelPrep(outcome: .failed))
+            case .alreadyCached, .disabled, .cancelled:
+                break
             }
         }
     }
@@ -573,9 +917,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showMoveToApplicationsAlert() {
         let alert = NSAlert()
         alert.messageText = "Move to Applications"
-        alert.informativeText = "MacParakeet must be in your Applications folder to work correctly. " +
-            "Running from a disk image prevents macOS from granting microphone and accessibility permissions.\n\n" +
-            "Drag MacParakeet to the Applications folder in the DMG window, then launch it from there."
+        alert.informativeText =
+            "MacParakeet must be in your Applications folder to work correctly. "
+            + "Running from a disk image prevents macOS from granting microphone and accessibility permissions.\n\n"
+            + "Drag MacParakeet to the Applications folder in the DMG window, then launch it from there."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Quit")
         alert.runModal()
@@ -585,11 +930,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Event Handlers
 
+    private func handleAccessibilityGrant() {
+        // Startup may have discarded every event tap before access was granted.
+        // Reuse the normal refresh path, which preserves recorder suspension.
+        hotkeyCoordinator?.refreshAllHotkeys()
+        if !isHotkeyRecorderActive {
+            transformsCoordinator?.resumeHotkeys()
+        }
+    }
+
     private func handleHotkeyTriggerChange() {
         hotkeyCoordinator?.refreshAllHotkeys()
         menuBarCoordinator.refreshHotkeyTitle()
         menuBarCoordinator.refreshMeetingHotkeyShortcut()
         transformsCoordinator?.reloadBindings()
+        voiceControlCoordinator?.installHotkey()
     }
 
     /// Any auxiliary hotkey change refreshes all three auxiliary hotkeys so a
@@ -624,6 +979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarCoordinator.refreshVoiceMemoHotkeyShortcut()
         menuBarCoordinator.refreshTranscriptionHotkeyShortcuts()
         transformsCoordinator?.reloadBindings()
+        voiceControlCoordinator?.installHotkey()
     }
 
     private func transformReservedHotkeysForTransforms() -> [TransformShortcutReservedHotkey] {
@@ -638,11 +994,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 trigger: settingsViewModel.pushToTalkHotkeyTrigger,
                 conflictMode: .bareModifierDictation
             ),
-            TransformShortcutReservedHotkey(name: "file transcription", trigger: settingsViewModel.fileTranscriptionHotkeyTrigger),
-            TransformShortcutReservedHotkey(name: "YouTube transcription", trigger: settingsViewModel.youtubeTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "additional hands-free shortcut", trigger: settingsViewModel.alternateHandsFreeHotkeyTrigger,
+                conflictMode: .bareModifierDictation),
+            TransformShortcutReservedHotkey(
+                name: "additional push-to-talk shortcut", trigger: settingsViewModel.alternatePushToTalkHotkeyTrigger,
+                conflictMode: .bareModifierDictation),
+            TransformShortcutReservedHotkey(
+                name: "file transcription", trigger: settingsViewModel.fileTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "video URL transcription", trigger: settingsViewModel.youtubeTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "AI-polished dictation",
+                trigger: settingsViewModel.dictationAIPolishHotkeyTrigger,
+                conflictMode: .bareModifierDictation
+            ),
         ]
         if AppFeatures.meetingRecordingEnabled {
-            reserved.append(TransformShortcutReservedHotkey(name: "meeting recording", trigger: settingsViewModel.meetingHotkeyTrigger))
+            reserved.append(
+                TransformShortcutReservedHotkey(
+                    name: "meeting recording", trigger: settingsViewModel.meetingHotkeyTrigger))
+        }
+        if AppFeatures.isVoiceControlAvailable() {
+            reserved.append(TransformShortcutReservedHotkey(name: "Voice Control", trigger: VoiceControlCoordinator.configuredHoldTrigger))
         }
         return reserved.filter { !$0.trigger.isDisabled }
     }
@@ -665,11 +1039,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func handleShowMeetingRecordingPillChange() {
+        meetingRecordingFlowCoordinator?.refreshFloatingPillVisibility()
+    }
+
+    private func applyInstantDictationPreference(refreshWarmCapture: Bool) {
+        guard let env = appEnvironment else { return }
+        instantDictationPreferenceGeneration += 1
+        let generation = instantDictationPreferenceGeneration
+        instantDictationPreferenceTask?.cancel()
+        instantDictationPreferenceTask = Task { [weak self, env] in
+            guard !Task.isCancelled else { return }
+            let enabled = env.runtimePreferences.instantDictationEnabled
+            let isCurrent = await MainActor.run {
+                self?.instantDictationPreferenceGeneration == generation
+            }
+            guard isCurrent, !Task.isCancelled else { return }
+            await env.audioProcessor.setInstantDictationEnabled(enabled)
+            let shouldRefresh = await MainActor.run {
+                self?.instantDictationPreferenceGeneration == generation
+            }
+            guard shouldRefresh, !Task.isCancelled else { return }
+            // System route changes post the same notification as a Settings
+            // selection. They must not rebuild an idle preparation: acquiring
+            // the device while Core Audio is still switching routes can block
+            // for hours and keep coreaudiod busy (#1227). Settings rebuilds the
+            // preparation itself for an explicit selection change.
+            if refreshWarmCapture, enabled {
+                await env.audioProcessor.refreshInstantDictationWarmCapture()
+            }
+        }
+    }
+
     private var hotkeyMenuTitle: String {
         hotkeyCoordinator?.hotkeyMenuTitle
             ?? AppHotkeyCoordinator.menuTitle(
                 handsFree: settingsViewModel.hotkeyTrigger,
-                pushToTalk: settingsViewModel.pushToTalkHotkeyTrigger
+                pushToTalk: settingsViewModel.pushToTalkHotkeyTrigger,
+                aiPolish: settingsViewModel.dictationAIPolishHotkeyTrigger,
+                alternateHandsFree: settingsViewModel.alternateHandsFreeHotkeyTrigger,
+                alternatePushToTalk: settingsViewModel.alternatePushToTalkHotkeyTrigger
             )
     }
 
@@ -680,6 +1089,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// Uses `menuBarPreference` from the dictation flow (state-machine-aware) so
     /// `.processing` can render correctly and terminal states do not linger red.
+    /// While a shortcut recorder (Settings or onboarding) captures a new
+    /// hotkey, stand the global CGEvent taps down so they can't swallow the
+    /// user's keyDown and silently fire their own actions (e.g. start a
+    /// meeting recording from inside Settings).
+    private func setGlobalHotkeysSuspendedForRecorder(_ isRecording: Bool) {
+        if isRecording {
+            activeHotkeyRecorderSessions += 1
+            guard activeHotkeyRecorderSessions == 1 else { return }
+            // Every recorder, including Settings, pauses onboarding rehearsal
+            // before its local key monitor starts.
+            onboardingHotkeyPreviewController.setCapturePaused(true)
+            hotkeyCoordinator?.suspend()
+            transformsCoordinator?.suspendHotkeys()
+            voiceControlCoordinator?.suspendHotkey()
+        } else {
+            guard activeHotkeyRecorderSessions > 0 else { return }
+            activeHotkeyRecorderSessions -= 1
+            guard activeHotkeyRecorderSessions == 0 else { return }
+            hotkeyCoordinator?.resume()
+            transformsCoordinator?.resumeHotkeys()
+            voiceControlCoordinator?.installHotkey()
+            onboardingHotkeyPreviewController.setCapturePaused(false)
+        }
+    }
+
     private func resolveAndUpdateMenuBarIcon() {
         let state = Self.resolveMenuBarState(
             isMeetingRecordingActive: meetingRecordingFlowCoordinator?.isMeetingRecordingActive == true,
@@ -738,15 +1172,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        meetingRecordingFlowCoordinator?.startRecording(trigger: .manual)
+        meetingRecordingFlowCoordinator?.startRecording(
+            trigger: .manual,
+            presentLivePanelWhenReady: true
+        )
     }
 
     private func presentActiveMeetingQuitAlert() -> NSApplication.TerminateReply {
+        guard meetingQuitTask == nil, !isPresentingQuitAlert else {
+            return .terminateCancel
+        }
         guard let quitState = meetingRecordingFlowCoordinator?.quitState else {
+            meetingActivityDetectionCoordinator?.stop()
             return .terminateNow
         }
+        isPresentingQuitAlert = true
+        defer { isPresentingQuitAlert = false }
 
         NSApp.activate(ignoringOtherApps: true)
+
+        // Hide the floating pill while the quit alert is up. It joins all
+        // Spaces, so during this app-modal alert it would otherwise linger as a
+        // draggable, non-interactive window — and if the alert lands on another
+        // Space the pill is all the user sees, reading as a frozen ghost.
+        // Restored below if the user keeps the app open.
+        meetingRecordingFlowCoordinator?.dismissFloatingPillForQuit()
+        var committedToQuit = false
 
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -761,12 +1212,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.buttons[0].hasDestructiveAction = true
             }
             if alert.runModal() == .alertFirstButtonReturn {
+                committedToQuit = true
                 finishMeetingThenQuit(discard: true)
             }
 
-        case .recording:
-            alert.messageText = "Meeting Recording in Progress"
-            alert.informativeText = "End and transcribe the meeting before quitting, discard the recording, or keep MacParakeet open."
+        case .capturing:
+            alert.messageText = "Meeting Recording Is Starting"
+            alert.informativeText =
+                "Audio may already be saving. End and save any captured audio, discard the recording, or keep MacParakeet open."
             alert.addButton(withTitle: "End & Transcribe")
             alert.addButton(withTitle: "Discard Recording")
             alert.addButton(withTitle: "Cancel Quit")
@@ -775,8 +1228,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             switch alert.runModal() {
             case .alertFirstButtonReturn:
+                committedToQuit = true
                 finishMeetingThenQuit(discard: false)
             case .alertSecondButtonReturn:
+                committedToQuit = true
+                finishMeetingThenQuit(discard: true)
+            default:
+                break
+            }
+
+        case .recording:
+            alert.messageText = "Meeting Recording in Progress"
+            alert.informativeText =
+                "End and transcribe the meeting before quitting, discard the recording, or keep MacParakeet open."
+            alert.addButton(withTitle: "End & Transcribe")
+            alert.addButton(withTitle: "Discard Recording")
+            alert.addButton(withTitle: "Cancel Quit")
+            if alert.buttons.indices.contains(1) {
+                alert.buttons[1].hasDestructiveAction = true
+            }
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                committedToQuit = true
+                finishMeetingThenQuit(discard: false)
+            case .alertSecondButtonReturn:
+                committedToQuit = true
                 finishMeetingThenQuit(discard: true)
             default:
                 break
@@ -784,12 +1260,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .finishing:
             alert.messageText = "Meeting Transcription in Progress"
-            alert.informativeText = "MacParakeet is saving the meeting. Finish transcription before quitting, or keep the app open."
+            alert.informativeText =
+                "MacParakeet is saving the meeting. Finish transcription before quitting, or keep the app open."
             alert.addButton(withTitle: "Finish & Quit")
             alert.addButton(withTitle: "Cancel Quit")
             if alert.runModal() == .alertFirstButtonReturn {
+                committedToQuit = true
                 finishMeetingThenQuit(discard: false)
             }
+        }
+
+        if !committedToQuit {
+            meetingRecordingFlowCoordinator?.restoreFloatingPillIfRecording()
         }
 
         return .terminateCancel
@@ -797,6 +1279,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func finishMeetingThenQuit(discard: Bool) {
         guard let coordinator = meetingRecordingFlowCoordinator else { return }
+
+        // The user committed to quitting — tear the floating pill down now so it
+        // doesn't sit on screen as a non-interactive window while the final
+        // transcription finishes in the background ahead of `NSApp.terminate`.
+        coordinator.dismissFloatingPillForQuit()
 
         meetingQuitTask?.cancel()
         meetingQuitTask = Task { @MainActor [weak self, coordinator] in
@@ -841,8 +1328,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Global Hotkey Unavailable"
         alert.informativeText =
-            "MacParakeet couldn’t enable the system-wide hotkey because Accessibility access is missing. " +
-            "You can still open the app manually, but dictation shortcuts won’t work until this is enabled."
+            "MacParakeet couldn’t enable the system-wide hotkey because Accessibility access is missing. "
+            + "You can still open the app manually, but dictation shortcuts won’t work until this is enabled."
         alert.addButton(withTitle: "Open Settings")
         alert.addButton(withTitle: "Not Now")
 
@@ -864,8 +1351,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         alert.messageText = "Hotkey Conflict"
         alert.informativeText =
-            "\(trigger.displayName) overlaps with \(conflictNames), so one of these shortcuts was not enabled. " +
-            "Open Settings to choose distinct shortcuts."
+            "\(trigger.displayName) overlaps with \(conflictNames), so one of these shortcuts was not enabled. "
+            + "Open Settings to choose distinct shortcuts."
         alert.addButton(withTitle: "Open Settings")
         alert.addButton(withTitle: "Not Now")
 

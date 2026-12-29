@@ -22,7 +22,7 @@ public enum DictationFlowState: Equatable, Sendable {
     case pendingStop(mode: FnKeyStateMachine.RecordingMode)
     /// Stop called, transcription in progress.
     case processing
-    /// Cancel countdown running (5 seconds). User can undo or confirm.
+    /// Cancel countdown running. User can undo or confirm.
     case cancelCountdown
     /// Terminal display state before returning to idle.
     case finishing(outcome: DictationFlowFinishOutcome)
@@ -109,10 +109,12 @@ public enum DictationFlowEffect: Equatable, Sendable {
     // Audio/service
     case checkEntitlements
     case startRecording(mode: FnKeyStateMachine.RecordingMode)
-    case stopRecordingAndTranscribe
+    case stopRecordingAndTranscribe(mode: FnKeyStateMachine.RecordingMode)
     case cancelRecording(reason: DictationFlowCancelReason)
     case discardRecording
-    case confirmCancel
+    /// Confirm a pending cancel. Pass a reason only when cancel telemetry has
+    /// not already been recorded by a preceding `cancelRecording` effect.
+    case confirmCancel(reason: DictationFlowCancelReason?)
     case undoCancelAndTranscribe
 
     // Paste
@@ -132,7 +134,7 @@ public enum DictationFlowEffect: Equatable, Sendable {
     // Timer management
     case startReadyDismissTimer
     case cancelReadyDismissTimer
-    case startCancelCountdown
+    case startCancelCountdown(seconds: Double)
     case cancelCancelCountdown
     case startDisplayDismissTimer(seconds: Double)
     case cancelAllTimers
@@ -151,6 +153,7 @@ public enum DictationFlowEffect: Equatable, Sendable {
 public struct DictationFlowStateMachine: Sendable, Equatable {
     public private(set) var state: DictationFlowState = .idle
     public private(set) var generation: Int = 0
+    public var undoCountdownSeconds: Double? = 5
 
     public init() {}
 
@@ -202,6 +205,11 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             guard gen == generation else { return [] }
             state = .startingService(mode: mode)
             return [.showRecordingOverlay(mode: mode), .startRecording(mode: mode), .updateMenuBar(.recording)]
+
+        case (.checkingEntitlements, .startFailed(let gen, let message)):
+            guard gen == generation else { return [] }
+            state = .finishing(outcome: .error(message))
+            return [.showError(message), .resetHotkeyStateMachine, .updateMenuBar(.idle), .startDisplayDismissTimer(seconds: 5)]
 
         case (.checkingEntitlements, .entitlementsDenied(let gen)):
             guard gen == generation else { return [] }
@@ -274,10 +282,10 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
 
         // MARK: Recording
 
-        case (.recording, .stopRequested):
+        case (.recording(let mode), .stopRequested):
             state = .processing
             return [
-                .cancelRecordingTask, .stopRecordingAndTranscribe,
+                .cancelRecordingTask, .stopRecordingAndTranscribe(mode: mode),
                 .showProcessingState, .updateMenuBar(.processing),
             ]
 
@@ -295,10 +303,28 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             return effects
 
         case (.recording, .cancelRequested(let reason)):
+            guard let undoCountdownSeconds else {
+                // Undo window disabled: record the cancel reason and discard
+                // immediately in one ordered coordinator task. Do not emit a
+                // separate .cancelRecording effect here; separate async effects
+                // could interleave, double-stop capture, and race the cancelled
+                // state.
+                // Deliberately omits .notifyHotkeyCancelledByUI: that effect
+                // blocks every hotkey until a later reset, but there is no
+                // countdown to expire on this path, so it would leave dictation
+                // shortcuts stuck. .resetHotkeyStateMachine returns them to idle.
+                state = .idle
+                return [
+                    .cancelRecordingTask, .confirmCancel(reason: reason), .hideOverlay,
+                    .resetHotkeyStateMachine, .updateMenuBar(.idle),
+                    .showIdlePill,
+                ]
+            }
             state = .cancelCountdown
             return [
                 .cancelRecordingTask, .cancelRecording(reason: reason),
-                .showCancelCountdown, .updateMenuBar(.idle), .startCancelCountdown,
+                .showCancelCountdown, .updateMenuBar(.idle),
+                .startCancelCountdown(seconds: undoCountdownSeconds),
                 .notifyHotkeyCancelledByUI,
             ]
 
@@ -329,10 +355,10 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
                 .hideOverlay, .hideIdlePill, .checkEntitlements,
             ]
 
-        case (.pendingStop, .recordingStarted(let gen)):
+        case (.pendingStop(let mode), .recordingStarted(let gen)):
             guard gen == generation else { return [] }
             state = .processing
-            return [.cancelRecordingTask, .stopRecordingAndTranscribe, .showProcessingState, .updateMenuBar(.processing)]
+            return [.cancelRecordingTask, .stopRecordingAndTranscribe(mode: mode), .showProcessingState, .updateMenuBar(.processing)]
 
         case (.pendingStop, .startFailed(let gen, let message)):
             guard gen == generation else { return [] }
@@ -363,17 +389,20 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
         case (.processing, .transcriptionCompleted(let gen)):
             guard gen == generation else { return [] }
             state = .finishing(outcome: .success)
-            return [.showSuccess, .updateMenuBar(.idle), .resignKeyWindow, .pasteTranscript]
+            return [.showSuccess, .updateMenuBar(.idle), .resignKeyWindow, .resetHotkeyStateMachine, .pasteTranscript]
 
         case (.processing, .transcriptionFailedNoSpeech(let gen)):
             guard gen == generation else { return [] }
             state = .finishing(outcome: .noSpeech)
-            return [.showNoSpeech, .updateMenuBar(.idle), .startDisplayDismissTimer(seconds: DictationFlowTiming.noSpeechDismissSeconds)]
+            return [
+                .showNoSpeech, .updateMenuBar(.idle), .resetHotkeyStateMachine,
+                .startDisplayDismissTimer(seconds: DictationFlowTiming.noSpeechDismissSeconds),
+            ]
 
         case (.processing, .transcriptionFailed(let gen, let message)):
             guard gen == generation else { return [] }
             state = .finishing(outcome: .error(message))
-            return [.showError(message), .updateMenuBar(.idle), .startDisplayDismissTimer(seconds: 5)]
+            return [.showError(message), .updateMenuBar(.idle), .resetHotkeyStateMachine, .startDisplayDismissTimer(seconds: 5)]
 
         case (.processing, .cancelRequested), (.processing, .dismissRequested):
             state = .idle
@@ -397,7 +426,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             state = .idle
             return [
                 .cancelCancelCountdown, .cancelActionTask,
-                .confirmCancel, .hideOverlay,
+                .confirmCancel(reason: nil), .hideOverlay,
                 .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill,
             ]
 
@@ -405,7 +434,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             guard gen == generation else { return [] }
             state = .idle
             return [
-                .confirmCancel, .hideOverlay,
+                .confirmCancel(reason: nil), .hideOverlay,
                 .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill,
             ]
 
@@ -415,7 +444,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             state = .checkingEntitlements(mode: mode)
             return [
                 .cancelCancelCountdown, .cancelActionTask,
-                .confirmCancel, .hideOverlay,
+                .confirmCancel(reason: nil), .hideOverlay,
                 .hideIdlePill, .checkEntitlements, .resetHotkeyStateMachine,
             ]
 
@@ -423,7 +452,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             state = .idle
             return [
                 .cancelAllTimers, .cancelActionTask,
-                .confirmCancel, .hideOverlay,
+                .confirmCancel(reason: nil), .hideOverlay,
                 .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill,
             ]
 
@@ -432,7 +461,7 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
             state = .idle
             return [
                 .cancelCancelCountdown, .cancelActionTask,
-                .confirmCancel, .hideOverlay,
+                .confirmCancel(reason: nil), .hideOverlay,
                 .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill,
             ]
 
@@ -440,7 +469,9 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
 
         case (.finishing(.success), .pasteSucceeded(let gen)):
             guard gen == generation else { return [] }
-            // Stay in finishing(.success), start dismiss timer
+            // Text is in; keep the success checkmark visible briefly so the
+            // dictation has a clear completion affordance. A fresh hotkey press
+            // while this dwells is still handled by the finishing restart path.
             return [.startDisplayDismissTimer(seconds: 0.8)]
 
         case (.finishing(.success), .pasteFailed(let gen, let message)):
@@ -456,6 +487,10 @@ public struct DictationFlowStateMachine: Sendable, Equatable {
                 .resetHotkeyStateMachine, .updateMenuBar(.idle), .showIdlePill,
             ]
 
+        // A hotkey press restarts from finishing. Do not reset the hotkeys
+        // here: the one that sent this event is mid-gesture, and a reset would
+        // drop its first tap or its held trigger, so the release would be
+        // ignored. Every transition into finishing already reset them.
         case (.finishing, .readyPillRequested):
             generation += 1
             state = .ready

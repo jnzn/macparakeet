@@ -3,7 +3,7 @@ import Foundation
 /// Deterministic 5-step text processing pipeline.
 /// Pure function: same input always produces same output.
 ///
-/// Steps: Filler Removal → Custom Words → Terminal Symbol Expansion (terminal profiles only) → Trailing Action Extraction → Snippet Expansion → Whitespace Cleanup
+/// Steps: Filler Removal → Custom Words → Terminal Symbol Expansion (terminal profiles only) → Trailing Action Extraction → Snippet Expansion (and spoken punctuation) → Whitespace Cleanup
 public struct TextProcessingPipeline: Sendable {
 
     public init() {}
@@ -16,7 +16,11 @@ public struct TextProcessingPipeline: Sendable {
         text: String,
         customWords: [CustomWord],
         snippets: [TextSnippet],
-        isTerminalProfile: Bool = false
+        insertionStyle: DictationInsertionStyle = .sentence,
+        spokenPunctuationEnabled: Bool = true,
+        removeUmFiller: Bool = true,
+        isTerminalProfile: Bool = false,
+        smartFormatting: Bool = false
     ) -> TextProcessingResult {
         guard !text.isEmpty else {
             return TextProcessingResult(text: "")
@@ -28,10 +32,17 @@ public struct TextProcessingPipeline: Sendable {
         var result = text
 
         // Step 1: Filler removal
-        result = removeFillers(from: result)
+        result = removeFillers(from: result, removeUmFiller: removeUmFiller)
 
         // Step 2: Custom word replacements
         result = applyCustomWords(to: result, words: customWords)
+
+        // Step 2.4: Smart formatting chain (opt-in). Runs after custom words so
+        // user replacements aren't disturbed, and before symbol expansion so
+        // digits/symbols are present when terminal profiles format.
+        if smartFormatting {
+            result = SpokenTextFormatter.format(result)
+        }
 
         // Step 2.5: Terminal symbol expansion (only for terminal app profiles)
         if isTerminalProfile {
@@ -50,12 +61,26 @@ public struct TextProcessingPipeline: Sendable {
             actionIDs.insert(matchedSnippet.id)
         }
 
-        // Step 4: Text snippet expansion (text-type only)
+        // Step 4: Text snippet expansion (text-type only), then built-in
+        // spoken punctuation. User snippets of the same trigger win.
         let (expandedText, expandedIDs) = expandSnippets(in: result, snippets: textSnippets)
         result = expandedText
+        if spokenPunctuationEnabled {
+            result = SpokenPunctuation.apply(to: result)
+        }
 
         // Step 5: Whitespace cleanup — skip first-letter capitalisation for terminal
-        result = cleanWhitespace(in: result, capitalizeFirst: !isTerminalProfile)
+        let protectedLeadingTerms = protectedLeadingTerms(
+            customWords: customWords,
+            textSnippets: textSnippets,
+            expandedSnippetIDs: expandedIDs
+        )
+        result = cleanWhitespace(
+            in: result,
+            insertionStyle: insertionStyle,
+            protectedLeadingTerms: protectedLeadingTerms,
+            capitalizeFirst: !isTerminalProfile
+        )
 
         return TextProcessingResult(
             text: result,
@@ -66,19 +91,27 @@ public struct TextProcessingPipeline: Sendable {
 
     // MARK: - Step 1: Filler Removal
 
-    /// Always-safe fillers (always removed)
-    /// Only pure hesitation sounds — words that never carry meaning.
+    /// Always-safe fillers (always removed).
+    /// Conservative hesitation spellings that do not conflict with supported languages.
     private static let alwaysSafeFillers = [
-        "um", "uh", "umm", "uhh"
+        "uh", "umm", "uhh",
     ]
 
+    /// English hesitation `um`. On by default; Portuguese/German speakers can
+    /// turn it off because `um` is a real word in those languages.
+    private static let englishUmFiller = "um"
+
     /// Pre-compiled filler regexes — avoids recompilation on every dictation.
-    private static let fillerRegexes: [NSRegularExpression] = alwaysSafeFillers.compactMap { filler in
+    private static let fillerRegexes: [NSRegularExpression] = alwaysSafeFillers.compactMap { fillerRegex(for: $0) }
+
+    private static let umFillerRegex: NSRegularExpression? = fillerRegex(for: englishUmFiller)
+
+    private static func fillerRegex(for filler: String) -> NSRegularExpression? {
         let pattern = "\\b\(NSRegularExpression.escapedPattern(for: filler))\\b"
         return try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }
 
-    func removeFillers(from text: String) -> String {
+    func removeFillers(from text: String, removeUmFiller: Bool = true) -> String {
         var result = text
 
         for regex in Self.fillerRegexes {
@@ -89,29 +122,58 @@ public struct TextProcessingPipeline: Sendable {
             )
         }
 
+        if removeUmFiller, let umRegex = Self.umFillerRegex {
+            result = umRegex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result),
+                withTemplate: ""
+            )
+        }
+
+        return cleanupFillerPunctuation(in: result)
+    }
+
+    /// STT often punctuates fillers (`Um, I think`, `I think, um, we`).
+    /// Removing the token alone leaves a leading comma/period or `,,`.
+    private static let doubledCommaRegex = try? NSRegularExpression(pattern: ",\\s*,+")
+    private static let leadingFillerPunctuationRegex = try? NSRegularExpression(
+        pattern: "^\\s*[,.]\\s+",
+        options: .anchorsMatchLines
+    )
+    private static let leftoverCommaAfterSentenceRegex = try? NSRegularExpression(
+        pattern: "([.!?])[ \\t]+,[ \\t]*"
+    )
+
+    private func cleanupFillerPunctuation(in text: String) -> String {
+        var result = text
+        if let regex = Self.doubledCommaRegex {
+            result = regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result),
+                withTemplate: ","
+            )
+        }
+        if let regex = Self.leftoverCommaAfterSentenceRegex {
+            result = regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result),
+                withTemplate: "$1 "
+            )
+        }
+        if let regex = Self.leadingFillerPunctuationRegex {
+            result = regex.stringByReplacingMatches(
+                in: result,
+                range: NSRange(result.startIndex..., in: result),
+                withTemplate: ""
+            )
+        }
         return result
     }
 
     // MARK: - Step 2: Custom Word Replacements
 
     func applyCustomWords(to text: String, words: [CustomWord]) -> String {
-        var result = text
-
-        for word in words {
-            guard word.isEnabled else { continue }
-
-            let replacement = word.replacement ?? word.word
-            let pattern = "\\b\(NSRegularExpression.escapedPattern(for: word.word))\\b"
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                result = regex.stringByReplacingMatches(
-                    in: result,
-                    range: NSRange(result.startIndex..., in: result),
-                    withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
-                )
-            }
-        }
-
-        return result
+        CustomWordReplacer(words: words).apply(to: text)
     }
 
     // MARK: - Step 3: Trailing Action Extraction
@@ -123,16 +185,17 @@ public struct TextProcessingPipeline: Sendable {
         guard !actionSnippets.isEmpty else { return (text, nil) }
 
         // Sort longest-trigger-first (same as expandSnippets)
-        let sorted = actionSnippets
+        let sorted =
+            actionSnippets
             .filter { $0.isEnabled }
             .sorted { $0.trigger.count > $1.trigger.count }
 
         for snippet in sorted {
-            // Punctuation-tolerant: match trigger at end with optional trailing punctuation.
+            // Punctuation-tolerant: match a separate trigger at end with optional trailing Unicode punctuation.
             // Normalize literal spaces to \s+ so filler removal gaps (double spaces) still match.
             let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger)
             let spaceNormalized = escaped.replacingOccurrences(of: " ", with: "\\s+")
-            let pattern = "\\b\(spaceNormalized)[.!?,;:]*\\s*$"
+            let pattern = "(?<!\\S)\(spaceNormalized)\\p{P}*\\s*$"
             guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
                 continue
             }
@@ -159,12 +222,14 @@ public struct TextProcessingPipeline: Sendable {
         var expandedIDs = Set<UUID>()
 
         // Sort longest-trigger-first to prevent partial matches
-        let sorted = snippets
+        let sorted =
+            snippets
             .filter { $0.isEnabled }
             .sorted { $0.trigger.count > $1.trigger.count }
 
         for snippet in sorted {
-            let pattern = "\\b\(NSRegularExpression.escapedPattern(for: snippet.trigger))\\b"
+            guard !snippet.trigger.isEmpty else { continue }
+            let pattern = LiteralTextPattern.wholeToken(snippet.trigger)
             guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
                 continue
             }
@@ -185,7 +250,12 @@ public struct TextProcessingPipeline: Sendable {
 
     // MARK: - Step 5: Whitespace Cleanup
 
-    func cleanWhitespace(in text: String, capitalizeFirst: Bool = true) -> String {
+    func cleanWhitespace(
+        in text: String,
+        insertionStyle: DictationInsertionStyle = .sentence,
+        protectedLeadingTerms: [String] = [],
+        capitalizeFirst: Bool = true
+    ) -> String {
         var result = text
 
         // 5a: Collapse multiple spaces
@@ -220,13 +290,103 @@ public struct TextProcessingPipeline: Sendable {
         // 5c: Trim
         result = result.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 5d: Capitalize first letter (skipped for terminal profiles)
-        if capitalizeFirst, let first = result.first, first.isLowercase {
-            result = first.uppercased() + result.dropFirst()
-        }
+        return applyInsertionStyle(
+            to: result,
+            insertionStyle: insertionStyle,
+            protectedLeadingTerms: protectedLeadingTerms,
+            capitalizeFirst: capitalizeFirst
+        )
+    }
 
+    func applyInsertionStyle(
+        to text: String,
+        insertionStyle: DictationInsertionStyle,
+        protectedLeadingTerms: [String] = [],
+        capitalizeFirst: Bool = true
+    ) -> String {
+        switch insertionStyle {
+        case .sentence:
+            return capitalizeFirst ? capitalizeFirstLetter(in: text) : text
+        case .inline:
+            let withoutTerminalPunctuation = removeTerminalSentencePunctuation(from: text)
+            return lowercaseLeadingSentenceCase(
+                in: withoutTerminalPunctuation,
+                protectedLeadingTerms: protectedLeadingTerms
+            )
+        }
+    }
+
+    func protectedLeadingTerms(
+        customWords: [CustomWord],
+        textSnippets: [TextSnippet],
+        expandedSnippetIDs: Set<UUID>
+    ) -> [String] {
+        let customTerms =
+            customWords
+            .filter(\.isEnabled)
+            .map { $0.replacement ?? $0.word }
+        let snippetTerms =
+            textSnippets
+            .filter { $0.isEnabled && expandedSnippetIDs.contains($0.id) }
+            .map(\.expansion)
+        return customTerms + snippetTerms
+    }
+
+    private func capitalizeFirstLetter(in text: String) -> String {
+        guard let first = text.first, first.isLowercase else { return text }
+        return first.uppercased() + text.dropFirst()
+    }
+
+    private func removeTerminalSentencePunctuation(from text: String) -> String {
+        var result = text
+        while let last = result.last, Self.inlineTerminalPunctuation.contains(last) {
+            result.removeLast()
+            result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return result
     }
+
+    private func lowercaseLeadingSentenceCase(
+        in text: String,
+        protectedLeadingTerms: [String]
+    ) -> String {
+        guard let first = text.first, first.isUppercase else { return text }
+        guard !hasProtectedLeadingTerm(text, protectedLeadingTerms: protectedLeadingTerms) else {
+            return text
+        }
+        guard !firstTokenHasIntentionalUppercase(in: text) else { return text }
+        return first.lowercased() + text.dropFirst()
+    }
+
+    private func firstTokenHasIntentionalUppercase(in text: String) -> Bool {
+        let token = text.prefix { !$0.isWhitespace }
+        if token.first == "I" {
+            guard let second = token.dropFirst().first else { return true }
+            if !second.isLowercase { return true }
+        }
+        return token.dropFirst().contains { $0.isUppercase }
+    }
+
+    private func hasProtectedLeadingTerm(
+        _ text: String,
+        protectedLeadingTerms: [String]
+    ) -> Bool {
+        for rawTerm in protectedLeadingTerms {
+            let term = rawTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, text.hasPrefix(term) else { continue }
+            let end = text.index(text.startIndex, offsetBy: term.count)
+            if end == text.endIndex || Self.isLeadingTermBoundary(text[end]) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isLeadingTermBoundary(_ character: Character) -> Bool {
+        character.isWhitespace || (!character.isLetter && !character.isNumber)
+    }
+
+    private static let inlineTerminalPunctuation: Set<Character> = [".", "!", "?"]
 
     // MARK: - Step 2.5: Terminal Symbol Expansion
 

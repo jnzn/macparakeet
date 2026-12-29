@@ -1,6 +1,8 @@
 import Foundation
 import OSLog
 
+private typealias OneShotBoolContinuation = OneShotContinuation<Bool>
+
 public enum STTSchedulerError: Error, LocalizedError, Equatable {
     case droppedDueToBackpressure(job: STTJobKind)
     case unavailable
@@ -19,17 +21,24 @@ public enum STTSchedulerError: Error, LocalizedError, Equatable {
 ///
 /// Jobs execute independently per slot so dictation can remain responsive while
 /// meeting and file work share an explicitly prioritized background path.
-public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEngineSwitching, SpeechEngineSwitchAvailabilityProviding, SpeechEngineSessionManaging {
+public actor STTScheduler: STTManaging, STTDictationPreviewTranscribing, SpeechEngineRoutedTranscribing,
+    STTLiveDictationTranscribing, SpeechEngineSwitching, SpeechEngineSwitchAvailabilityProviding,
+    SpeechEngineSessionManaging, SpeechEngineTelemetryAttributing, SpeechEngineRoutedWarmUpManaging
+{
     private struct ScheduledJob: Sendable {
         let id: UUID
         let audioPath: String
         let job: STTJobKind
-        let speechEngine: SpeechEngineSelection?
+        let speechEngine: SpeechEngineSelection
         let enqueueOrder: UInt64
         let onProgress: (@Sendable (Int, Int) -> Void)?
 
         var slot: SchedulerSlot {
             SchedulerSlot(job: job)
+        }
+
+        var serialResource: SchedulerSerialResource? {
+            speechEngine.engine == .cohere ? .cohere : nil
         }
     }
 
@@ -40,10 +49,29 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         var currentWaitTask: Task<Void, Never>?
     }
 
+    private struct DictationPreviewExecution: Sendable {
+        let id: UUID
+        let task: Task<STTResult, Error>
+    }
+
+    private enum LiveDictationSessionState: Equatable {
+        case active(UUID)
+        case finishing(UUID)
+        case cancelling(UUID)
+
+        var id: UUID {
+            switch self {
+            case .active(let id), .finishing(let id), .cancelling(let id):
+                return id
+            }
+        }
+    }
+
     private let logger = Logger(subsystem: "com.macparakeet.core", category: "STTScheduler")
     private let runtime: STTRuntimeProtocol
     private let meetingLiveChunkBacklogLimit: Int
     private let runtimeOperationWatchdogTimeout: Duration
+    private let dictationPreviewDrainTimeout: Duration
 
     private var enqueueCounter: UInt64 = 0
     private var continuations: [UUID: CheckedContinuation<STTResult, Error>] = [:]
@@ -52,8 +80,29 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     )
     private var cancelledJobIDs: Set<UUID> = []
     private var acceptsNewJobs = true
+    private var pendingJobAdmissionCount = 0
     private var activeSpeechEngineSessionIDs: Set<UUID> = []
     private var speechEngineSwitchTask: Task<Void, Error>?
+    private var dictationPreviewExecution: DictationPreviewExecution?
+    private var liveDictationSession: LiveDictationSessionState? {
+        didSet {
+            guard oldValue != nil, liveDictationSession == nil else { return }
+            let waiters = liveDictationSessionWaiters
+            liveDictationSessionWaiters = []
+            for waiter in waiters {
+                waiter.resume()
+            }
+            // A recorded-file dictation job may be waiting for the live
+            // session to release the interactive lane.
+            startNextJobsIfNeeded()
+        }
+    }
+    private var liveDictationSessionWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Appends still inside the runtime. A cancel keeps the lane reserved
+    /// until they return: a late append would otherwise run inference on the
+    /// same native manager as the next interactive job.
+    private var liveDictationAppendsInFlight = 0
+    private var liveDictationAppendDrainWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// - Parameter meetingLiveChunkBacklogLimit: Maximum pending live-preview chunks before the
     ///   oldest is dropped. 120 ≈ 4 minutes of dual-source 5-second chunks emitted every ~4
@@ -66,21 +115,25 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     public init(
         runtime: STTRuntime = STTRuntime(),
         meetingLiveChunkBacklogLimit: Int = 120,
-        runtimeOperationWatchdogTimeout: Duration = .seconds(30)
+        runtimeOperationWatchdogTimeout: Duration = .seconds(30),
+        dictationPreviewDrainTimeout: Duration = .seconds(2)
     ) {
         self.runtime = runtime as STTRuntimeProtocol
         self.meetingLiveChunkBacklogLimit = max(1, meetingLiveChunkBacklogLimit)
         self.runtimeOperationWatchdogTimeout = runtimeOperationWatchdogTimeout
+        self.dictationPreviewDrainTimeout = dictationPreviewDrainTimeout
     }
 
     init(
         runtimeProvider: STTRuntimeProtocol,
         meetingLiveChunkBacklogLimit: Int = 120,
-        runtimeOperationWatchdogTimeout: Duration = .seconds(30)
+        runtimeOperationWatchdogTimeout: Duration = .seconds(30),
+        dictationPreviewDrainTimeout: Duration = .seconds(2)
     ) {
         self.runtime = runtimeProvider
         self.meetingLiveChunkBacklogLimit = max(1, meetingLiveChunkBacklogLimit)
         self.runtimeOperationWatchdogTimeout = runtimeOperationWatchdogTimeout
+        self.dictationPreviewDrainTimeout = dictationPreviewDrainTimeout
     }
 
     public func transcribe(
@@ -88,16 +141,27 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         job: STTJobKind,
         onProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> STTResult {
+        try Task.checkCancellation()
         let id = UUID()
+        pendingJobAdmissionCount += 1
+        var admissionOpen = true
+        defer {
+            if admissionOpen {
+                pendingJobAdmissionCount -= 1
+            }
+        }
+        let selection = await runtime.currentSpeechEngineSelection()
         try Task.checkCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                admissionOpen = false
+                pendingJobAdmissionCount -= 1
                 enqueue(
                     ScheduledJob(
                         id: id,
                         audioPath: audioPath,
                         job: job,
-                        speechEngine: nil,
+                        speechEngine: selection,
                         enqueueOrder: nextEnqueueOrder(),
                         onProgress: onProgress
                     ),
@@ -109,6 +173,14 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
                 await self?.cancel(jobID: id)
             }
         }
+    }
+
+    public func currentSpeechEngineSelection() async -> SpeechEngineSelection {
+        await runtime.currentSpeechEngineSelection()
+    }
+
+    public func currentSpeechEngineTelemetryAttribution() async -> SpeechEngineTelemetryAttribution? {
+        await runtime.currentSpeechEngineTelemetryAttribution()
     }
 
     public func transcribe(
@@ -140,8 +212,151 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         }
     }
 
+    public func beginLiveDictationTranscription(
+        onPartial: @escaping @Sendable (String) -> Void
+    ) async throws -> UUID {
+        guard acceptsNewJobs else {
+            throw STTSchedulerError.unavailable
+        }
+        guard liveDictationSession == nil else {
+            throw STTError.engineBusy
+        }
+        guard dictationPreviewExecution == nil else {
+            throw STTError.engineBusy
+        }
+        let interactiveState = slotState(for: .interactive)
+        guard interactiveState.currentJob == nil,
+            interactiveState.pendingJobs.isEmpty
+        else {
+            throw STTError.engineBusy
+        }
+
+        let id = UUID()
+        liveDictationSession = .active(id)
+        do {
+            let capabilities = await runtime.currentSpeechEngineCapabilities()
+            guard capabilities.supportsNativeLiveDictation else {
+                throw STTLiveDictationTranscriptionError.unsupportedEngine(capabilities.key.engine)
+            }
+            try await runtime.beginLiveDictationTranscription(
+                sessionID: id,
+                onPartial: onPartial
+            )
+            // A quiesce (engine switch, shutdown, cache clear) may have run
+            // while runtime.begin was in flight; its runtime-level cancel was
+            // a no-op because the runtime session did not exist yet. If our
+            // reservation is gone, unwind the runtime session we just created
+            // or it would be orphaned and block the interactive lane forever.
+            guard liveDictationSession == .active(id) else {
+                await runtime.cancelLiveDictationTranscription(sessionID: id)
+                throw STTSchedulerError.unavailable
+            }
+            return id
+        } catch {
+            if liveDictationSession?.id == id {
+                liveDictationSession = nil
+            }
+            throw error
+        }
+    }
+
+    public func appendLiveDictationSamples(_ samples: [Float], sessionID: UUID) async throws {
+        guard liveDictationSession == .active(sessionID) else {
+            throw STTLiveDictationTranscriptionError.sessionNotActive
+        }
+        liveDictationAppendsInFlight += 1
+        defer {
+            liveDictationAppendsInFlight -= 1
+            if liveDictationAppendsInFlight == 0 {
+                let waiters = liveDictationAppendDrainWaiters
+                liveDictationAppendDrainWaiters = []
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+        try await runtime.appendLiveDictationSamples(samples, sessionID: sessionID)
+    }
+
+    private func waitForLiveDictationAppendsToDrain() async {
+        while liveDictationAppendsInFlight > 0 {
+            await withCheckedContinuation { continuation in
+                liveDictationAppendDrainWaiters.append(continuation)
+            }
+        }
+    }
+
+    public func finishLiveDictationTranscription(sessionID: UUID) async throws -> STTResult {
+        guard liveDictationSession == .active(sessionID) else {
+            throw STTLiveDictationTranscriptionError.sessionNotActive
+        }
+        liveDictationSession = .finishing(sessionID)
+        defer {
+            if liveDictationSession == .finishing(sessionID) {
+                liveDictationSession = nil
+            }
+        }
+        return try await runtime.finishLiveDictationTranscription(sessionID: sessionID)
+    }
+
+    public func cancelLiveDictationTranscription(sessionID: UUID) async {
+        guard liveDictationSession == .active(sessionID) else { return }
+        liveDictationSession = .cancelling(sessionID)
+        await observingRuntimeTimeout(reason: "live_dictation_cancel") {
+            await runtime.cancelLiveDictationTranscription(sessionID: sessionID)
+            await waitForLiveDictationAppendsToDrain()
+        }
+        if liveDictationSession == .cancelling(sessionID) {
+            liveDictationSession = nil
+        }
+    }
+
+    public func transcribeDictationPreview(
+        samples: [Float],
+        speechEngine selection: SpeechEngineSelection
+    ) async throws -> STTResult {
+        try Task.checkCancellation()
+        guard !samples.isEmpty else {
+            throw STTError.transcriptionFailed("No dictation preview samples")
+        }
+        guard acceptsNewJobs, speechEngineSwitchTask == nil else {
+            throw STTSchedulerError.unavailable
+        }
+        guard liveDictationSession == nil else {
+            throw STTError.engineBusy
+        }
+        guard dictationPreviewExecution == nil else {
+            throw STTError.engineBusy
+        }
+
+        let id = UUID()
+        let task = Task {
+            try await runtime.transcribeDictationPreview(samples: samples, speechEngine: selection)
+        }
+        dictationPreviewExecution = DictationPreviewExecution(id: id, task: task)
+        defer {
+            clearDictationPreviewExecution(id: id)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    public func cancelDictationPreview() async {
+        await cancelDictationPreviewIfNeeded()
+    }
+
     public func warmUp(onProgress: (@Sendable (String) -> Void)?) async throws {
         try await runtime.warmUp(onProgress: onProgress)
+    }
+
+    public func warmUp(
+        speechEngine: SpeechEngineSelection,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws {
+        try await runtime.warmUp(speechEngine: speechEngine, onProgress: onProgress)
     }
 
     public func backgroundWarmUp() async {
@@ -160,8 +375,13 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         await runtime.isReady()
     }
 
+    public func isReady(speechEngine: SpeechEngineSelection) async -> Bool {
+        await runtime.isReady(speechEngine: speechEngine)
+    }
+
     public func clearModelCache() async {
-        await quiesce(restoreAcceptsNewJobs: true)
+        await quiesce(restoreAcceptsNewJobs: false)
+        defer { acceptsNewJobs = true }
         await observingRuntimeTimeout(reason: "clear_model_cache") {
             await runtime.clearModelCache()
         }
@@ -182,10 +402,14 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         _ preference: SpeechEnginePreference,
         onProgress: (@Sendable (String) -> Void)?
     ) async throws {
+        guard await cancelDictationPreviewIfNeeded() else {
+            throw STTError.engineBusy
+        }
         guard acceptsNewJobs,
-              activeSpeechEngineSessionIDs.isEmpty,
-              !hasQueuedOrRunningJobs,
-              speechEngineSwitchTask == nil else {
+            activeSpeechEngineSessionIDs.isEmpty,
+            !hasQueuedOrRunningJobs,
+            speechEngineSwitchTask == nil
+        else {
             throw STTError.engineBusy
         }
 
@@ -199,6 +423,76 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
             acceptsNewJobs = true
         }
         try await observingRuntimeTimeoutThrowing(reason: "set_speech_engine") {
+            try await withTaskCancellationHandler {
+                try await switchTask.value
+            } onCancel: {
+                switchTask.cancel()
+            }
+        }
+    }
+
+    public func setParakeetModelVariant(
+        _ variant: ParakeetModelVariant,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws {
+        guard await cancelDictationPreviewIfNeeded() else {
+            throw STTError.engineBusy
+        }
+        // Shares the engine-switch guard + task slot: a variant swap reloads the
+        // model and must not race transcription, meetings, or an engine switch.
+        guard acceptsNewJobs,
+            activeSpeechEngineSessionIDs.isEmpty,
+            !hasQueuedOrRunningJobs,
+            speechEngineSwitchTask == nil
+        else {
+            throw STTError.engineBusy
+        }
+
+        acceptsNewJobs = false
+        let switchTask = Task {
+            try await runtime.setParakeetModelVariant(variant, onProgress: onProgress)
+        }
+        speechEngineSwitchTask = switchTask
+        defer {
+            speechEngineSwitchTask = nil
+            acceptsNewJobs = true
+        }
+        try await observingRuntimeTimeoutThrowing(reason: "set_parakeet_model_variant") {
+            try await withTaskCancellationHandler {
+                try await switchTask.value
+            } onCancel: {
+                switchTask.cancel()
+            }
+        }
+    }
+
+    public func setNemotronModelVariant(
+        _ variant: NemotronModelVariant,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws {
+        guard await cancelDictationPreviewIfNeeded() else {
+            throw STTError.engineBusy
+        }
+        // Shares the engine-switch guard + task slot: a variant swap reloads the
+        // model and must not race transcription, meetings, or an engine switch.
+        guard acceptsNewJobs,
+            activeSpeechEngineSessionIDs.isEmpty,
+            !hasQueuedOrRunningJobs,
+            speechEngineSwitchTask == nil
+        else {
+            throw STTError.engineBusy
+        }
+
+        acceptsNewJobs = false
+        let switchTask = Task {
+            try await runtime.setNemotronModelVariant(variant, onProgress: onProgress)
+        }
+        speechEngineSwitchTask = switchTask
+        defer {
+            speechEngineSwitchTask = nil
+            acceptsNewJobs = true
+        }
+        try await observingRuntimeTimeoutThrowing(reason: "set_nemotron_model_variant") {
             try await withTaskCancellationHandler {
                 try await switchTask.value
             } onCancel: {
@@ -224,15 +518,29 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     }
 
     public func beginSpeechEngineSession() async -> SpeechEngineLease {
+        // Reserve the session slot before the first suspension point. From
+        // here on, the `activeSpeechEngineSessionIDs.isEmpty` guard in
+        // setSpeechEngine / setParakeetModelVariant fails, so no engine
+        // switch can start while this method is suspended below. Inserting
+        // the ID only after reading the selection left a TOCTOU window: a
+        // switch could interleave at either await and the lease would pin a
+        // different engine than the runtime ends up on (AUDIT-071).
+        let sessionID = UUID()
+        activeSpeechEngineSessionIDs.insert(sessionID)
+
+        // Drain a switch that was already in flight when we entered; the
+        // reservation above guarantees no new one starts behind it.
         if let speechEngineSwitchTask {
             let result = await speechEngineSwitchTask.result
             if case .failure(let error) = result {
-                logger.warning("Proceeding with speech engine session after failed engine switch: \(error.localizedDescription, privacy: .public)")
+                logger.warning(
+                    "Proceeding with speech engine session after failed engine switch: \(error.localizedDescription, privacy: .public)"
+                )
             }
         }
-        let lease = SpeechEngineLease(selection: await runtime.currentSpeechEngineSelection())
-        activeSpeechEngineSessionIDs.insert(lease.id)
-        return lease
+        let selection = await runtime.currentSpeechEngineSelection()
+        let capabilities = await runtime.currentSpeechEngineCapabilities()
+        return SpeechEngineLease(id: sessionID, selection: selection, capabilities: capabilities)
     }
 
     public func endSpeechEngineSession(_ lease: SpeechEngineLease) async {
@@ -253,12 +561,16 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
             return
         }
 
+        // An interactive job that arrives while a live dictation session owns
+        // the lane waits for it instead of failing. Rejecting it would cost
+        // the caller its recorded audio (issue #1131).
         continuations[job.id] = continuation
         var currentSlotState = slotState(for: job.slot)
 
         if job.job == .meetingLiveChunk,
-           pendingMeetingLiveJobCount(in: currentSlotState) >= meetingLiveChunkBacklogLimit,
-           let droppedJob = dropOldestPendingMeetingLiveJob(in: &currentSlotState) {
+            pendingMeetingLiveJobCount(in: currentSlotState) >= meetingLiveChunkBacklogLimit,
+            let droppedJob = dropOldestPendingMeetingLiveJob(in: &currentSlotState)
+        {
             logger.notice(
                 "stt_backpressure drop_pending_meeting_live_chunk id=\(droppedJob.id.uuidString, privacy: .public)"
             )
@@ -269,7 +581,7 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
 
         currentSlotState.pendingJobs.append(job)
         setSlotState(currentSlotState, for: job.slot)
-        startNextJobIfNeeded(in: job.slot)
+        startNextJobsIfNeeded()
     }
 
     private func nextEnqueueOrder() -> UInt64 {
@@ -286,9 +598,10 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     }
 
     private var hasQueuedOrRunningJobs: Bool {
-        slotStates.values.contains { state in
-            state.currentJob != nil || !state.pendingJobs.isEmpty
-        }
+        pendingJobAdmissionCount > 0 || liveDictationSession != nil
+            || slotStates.values.contains { state in
+                state.currentJob != nil || !state.pendingJobs.isEmpty
+            }
     }
 
     private func pendingMeetingLiveJobCount(in slotState: SlotState) -> Int {
@@ -300,10 +613,12 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     }
 
     private func dropOldestPendingMeetingLiveJob(in slotState: inout SlotState) -> ScheduledJob? {
-        guard let index = slotState.pendingJobs.enumerated()
-            .filter({ $0.element.job == .meetingLiveChunk })
-            .min(by: { $0.element.enqueueOrder < $1.element.enqueueOrder })?
-            .offset else {
+        guard
+            let index = slotState.pendingJobs.enumerated()
+                .filter({ $0.element.job == .meetingLiveChunk })
+                .min(by: { $0.element.enqueueOrder < $1.element.enqueueOrder })?
+                .offset
+        else {
             return nil
         }
         return slotState.pendingJobs.remove(at: index)
@@ -312,6 +627,9 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
     private func startNextJobIfNeeded(in slot: SchedulerSlot) {
         var currentSlotState = slotState(for: slot)
         guard currentSlotState.currentJob == nil else { return }
+        // The native engine's interactive lane belongs to the live session
+        // until it finishes or cancels; the didSet above restarts this slot.
+        guard !(slot == .interactive && liveDictationSession != nil) else { return }
         guard let next = dequeueNextJob(in: &currentSlotState) else {
             setSlotState(currentSlotState, for: slot)
             return
@@ -319,16 +637,12 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
 
         currentSlotState.currentJob = next
         currentSlotState.currentExecutionTask = Task {
-            if let speechEngine = next.speechEngine {
-                try await runtime.transcribe(
-                    audioPath: next.audioPath,
-                    job: next.job,
-                    speechEngine: speechEngine,
-                    onProgress: next.onProgress
-                )
-            } else {
-                try await runtime.transcribe(audioPath: next.audioPath, job: next.job, onProgress: next.onProgress)
-            }
+            try await runtime.transcribe(
+                audioPath: next.audioPath,
+                job: next.job,
+                speechEngine: next.speechEngine,
+                onProgress: next.onProgress
+            )
         }
         currentSlotState.currentWaitTask = Task { [weak self] in
             await self?.awaitCurrentJobCompletion(jobID: next.id, in: slot)
@@ -336,18 +650,35 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
         setSlotState(currentSlotState, for: slot)
     }
 
+    private func startNextJobsIfNeeded() {
+        for slot in SchedulerSlot.allCases {
+            startNextJobIfNeeded(in: slot)
+        }
+    }
+
     private func dequeueNextJob(in slotState: inout SlotState) -> ScheduledJob? {
-        guard let index = slotState.pendingJobs.indices.min(by: { lhs, rhs in
-            let left = slotState.pendingJobs[lhs]
-            let right = slotState.pendingJobs[rhs]
-            if left.job.priorityRank != right.job.priorityRank {
-                return left.job.priorityRank < right.job.priorityRank
-            }
-            return left.enqueueOrder < right.enqueueOrder
-        }) else {
+        guard
+            let index = slotState.pendingJobs.indices
+                .filter({ !isSerialResourceBusy(for: slotState.pendingJobs[$0]) })
+                .min(by: { lhs, rhs in
+                    let left = slotState.pendingJobs[lhs]
+                    let right = slotState.pendingJobs[rhs]
+                    if left.job.priorityRank != right.job.priorityRank {
+                        return left.job.priorityRank < right.job.priorityRank
+                    }
+                    return left.enqueueOrder < right.enqueueOrder
+                })
+        else {
             return nil
         }
         return slotState.pendingJobs.remove(at: index)
+    }
+
+    private func isSerialResourceBusy(for job: ScheduledJob) -> Bool {
+        guard let resource = job.serialResource else { return false }
+        return slotStates.values.contains { state in
+            state.currentJob?.serialResource == resource
+        }
     }
 
     private func awaitCurrentJobCompletion(jobID: UUID, in slot: SchedulerSlot) async {
@@ -382,7 +713,7 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
             continuation?.resume(throwing: error)
         }
 
-        startNextJobIfNeeded(in: slot)
+        startNextJobsIfNeeded()
     }
 
     private func cancel(jobID: UUID) {
@@ -421,11 +752,79 @@ public actor STTScheduler: STTManaging, SpeechEngineRoutedTranscribing, SpeechEn
 
     private func quiesce(restoreAcceptsNewJobs: Bool) async {
         acceptsNewJobs = false
+        await cancelAndDrainDictationPreviewIfNeeded()
         cancelAllPendingJobs()
+        await cancelLiveDictationSessionIfNeeded()
         await cancelAndDrainRunningJobs()
         if restoreAcceptsNewJobs {
             acceptsNewJobs = true
         }
+    }
+
+    private func cancelLiveDictationSessionIfNeeded() async {
+        switch liveDictationSession {
+        case .active(let sessionID):
+            liveDictationSession = .cancelling(sessionID)
+            await runtime.cancelLiveDictationTranscription(sessionID: sessionID)
+            await waitForLiveDictationAppendsToDrain()
+            if liveDictationSession == .cancelling(sessionID) {
+                liveDictationSession = nil
+            }
+        case .finishing, .cancelling:
+            await waitForLiveDictationSessionToEnd()
+        case nil:
+            return
+        }
+    }
+
+    private func waitForLiveDictationSessionToEnd() async {
+        while liveDictationSession != nil {
+            await withCheckedContinuation { continuation in
+                liveDictationSessionWaiters.append(continuation)
+            }
+        }
+    }
+
+    @discardableResult
+    private func cancelDictationPreviewIfNeeded() async -> Bool {
+        guard let execution = dictationPreviewExecution else { return true }
+        execution.task.cancel()
+        let drained = await waitForDictationPreviewDrain(execution.task)
+        if drained {
+            clearDictationPreviewExecution(id: execution.id)
+        } else {
+            Telemetry.send(.sttRuntimeUnhealthy(reason: "dictation_preview_cancel_drain"))
+        }
+        return drained
+    }
+
+    private func cancelAndDrainDictationPreviewIfNeeded() async {
+        guard let execution = dictationPreviewExecution else { return }
+        execution.task.cancel()
+        await observingRuntimeTimeout(reason: "dictation_preview_cancel_drain") {
+            _ = await execution.task.result
+        }
+        clearDictationPreviewExecution(id: execution.id)
+    }
+
+    private func waitForDictationPreviewDrain(_ task: Task<STTResult, Error>) async -> Bool {
+        let timeout = dictationPreviewDrainTimeout
+        return await withCheckedContinuation { continuation in
+            let gate = OneShotBoolContinuation(continuation)
+            Task {
+                _ = await task.result
+                gate.resume(returning: true)
+            }
+            Task {
+                try? await Task.sleep(for: timeout)
+                gate.resume(returning: false)
+            }
+        }
+    }
+
+    private func clearDictationPreviewExecution(id: UUID) {
+        guard dictationPreviewExecution?.id == id else { return }
+        dictationPreviewExecution = nil
     }
 
     private func cancelAndDrainRunningJobs() async {
@@ -495,6 +894,10 @@ private enum SchedulerSlot: CaseIterable, Sendable {
             self = .background
         }
     }
+}
+
+private enum SchedulerSerialResource: Sendable {
+    case cohere
 }
 
 private extension STTJobKind {

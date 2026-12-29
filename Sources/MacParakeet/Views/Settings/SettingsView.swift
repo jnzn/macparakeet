@@ -4,55 +4,6 @@ import AppKit
 import MacParakeetCore
 import MacParakeetViewModels
 
-enum SettingsHotkeyConflictMessage {
-    static func disabled(conflictingWith rowName: String, trigger: HotkeyTrigger) -> String {
-        "Disabled — conflicts with \(rowName) (\(trigger.formattedLabel))."
-    }
-
-    static func blocked(conflictingWith rowName: String, trigger: HotkeyTrigger) -> String {
-        "Conflicts with \(rowName) (\(trigger.formattedLabel))."
-    }
-}
-
-enum SettingsDictationHotkeyConflictPolicy {
-    static func validation(
-        candidate: HotkeyTrigger,
-        peer: HotkeyTrigger,
-        peerName: String
-    ) -> HotkeyTrigger.ValidationResult? {
-        guard candidate.overlaps(with: peer) else { return nil }
-        if HotkeyTrigger.isSharedDictationGesture(handsFree: candidate, pushToTalk: peer) {
-            return nil
-        }
-        return .blocked(SettingsHotkeyConflictMessage.blocked(
-            conflictingWith: peerName,
-            trigger: peer
-        ))
-    }
-
-    static func existingConflictMessage(
-        trigger: HotkeyTrigger,
-        peer: HotkeyTrigger,
-        peerName: String,
-        disablesTrigger: Bool
-    ) -> String? {
-        guard trigger.overlaps(with: peer) else { return nil }
-        if HotkeyTrigger.isSharedDictationGesture(handsFree: trigger, pushToTalk: peer) {
-            return nil
-        }
-        if disablesTrigger {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: peerName,
-                trigger: peer
-            )
-        }
-        return SettingsHotkeyConflictMessage.blocked(
-            conflictingWith: peerName,
-            trigger: peer
-        )
-    }
-}
-
 enum SettingsDictationHotkeyDisplay {
     static func pushToTalkDisplayLabelOverride(
         pushToTalk: HotkeyTrigger,
@@ -110,12 +61,31 @@ enum SettingsDictationHotkeyDisplay {
     }
 }
 
+private extension SettingsCaptureWorkflow {
+    var title: LocalizedStringKey {
+        switch self {
+        case .dictation: "Dictation"
+        case .transcription: "Transcription"
+        case .meetings: "Meetings"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .dictation: "waveform"
+        case .transcription: "doc.text"
+        case .meetings: "record.circle"
+        }
+    }
+}
+
 struct SettingsView: View {
     @Bindable var viewModel: SettingsViewModel
     @Bindable var llmSettingsViewModel: LLMSettingsViewModel
-    @Bindable var aiAssistantSettingsViewModel: AIAssistantSettingsViewModel
+    @Bindable var voiceProfilesViewModel: VoiceProfilesViewModel
     let transformHotkeys: [Prompt]
     let requestedTab: SettingsTab?
+    let requestedAnchor: String?
     let requestedTabRevision: Int
     let onRequestedTabConsumed: () -> Void
     /// Fired by each `HotkeyRecorderView` when it starts/stops capturing
@@ -134,22 +104,33 @@ struct SettingsView: View {
     /// a tab swap, which mounts a new ScrollView.
     @State private var pendingScrollTarget: String?
     @State private var copiedBuildIdentity = false
+    /// Which downloaded model a destructive confirmation is pending for. Drives
+    /// the shared delete-confirmation alert on the Engine tab.
+    @State private var pendingModelDeletion: PendingModelDeletion?
+    @State private var pendingMeetingAudioRetention: PendingMeetingAudioRetention?
+    @State private var coherePolicyRelaunchInFlight = false
+    @State private var showVoiceProfiles = false
+    /// Owned by this view rather than the app: the sheet is the only consumer,
+    /// and it reloads from the store each time it opens.
+    @State private var advancedTranscriptionExpanded = false
 
     init(
         viewModel: SettingsViewModel,
         llmSettingsViewModel: LLMSettingsViewModel,
-        aiAssistantSettingsViewModel: AIAssistantSettingsViewModel,
+        voiceProfilesViewModel: VoiceProfilesViewModel,
         transformHotkeys: [Prompt] = [],
         requestedTab: SettingsTab? = nil,
+        requestedAnchor: String? = nil,
         requestedTabRevision: Int = 0,
         onRequestedTabConsumed: @escaping () -> Void = {},
         onHotkeyRecordingStateChanged: @escaping (Bool) -> Void
     ) {
         self.viewModel = viewModel
         self.llmSettingsViewModel = llmSettingsViewModel
-        self.aiAssistantSettingsViewModel = aiAssistantSettingsViewModel
+        self.voiceProfilesViewModel = voiceProfilesViewModel
         self.transformHotkeys = transformHotkeys
         self.requestedTab = requestedTab
+        self.requestedAnchor = requestedAnchor
         self.requestedTabRevision = requestedTabRevision
         self.onRequestedTabConsumed = onRequestedTabConsumed
         self.onHotkeyRecordingStateChanged = onHotkeyRecordingStateChanged
@@ -174,13 +155,17 @@ struct SettingsView: View {
             Group {
                 if rootViewModel.isSearching {
                     SettingsSearchResultsList(
-                        results: SettingsSearchIndex.matches(rootViewModel.searchQuery),
+                        results: SettingsSearchIndex.matches(
+                            rootViewModel.searchQuery,
+                            hasEnrolledVoices: voiceProfilesViewModel.hasEnrolledVoices,
+                            speakerDetectionEnabled: viewModel.meetingSpeakerDiarization
+                        ),
                         onSelect: handleSearchResultTap
                     )
                 } else {
                     switch rootViewModel.activeTab {
-                    case .modes:
-                        modesTabContent
+                    case .capture:
+                        captureTabContent
                     case .engine:
                         engineTabContent
                     case .ai:
@@ -194,30 +179,44 @@ struct SettingsView: View {
         }
         .background(DesignSystem.Colors.background)
         .background(focusSearchHotkey)
+        .task {
+            // Search can open before the Meeting Recording card ever mounts.
+            // Its management destination must reflect existing voices then too.
+            await voiceProfilesViewModel.load()
+        }
         .onAppear {
             viewModel.refreshLaunchAtLoginStatus()
             viewModel.startPermissionPolling()
             viewModel.refreshStats()
             viewModel.refreshEntitlements()
-            viewModel.refreshModelStatus()
+            viewModel.engine.refreshModelStatus()
+            viewModel.engine.refreshSpeechEngineSwitchAvailability()
             viewModel.refreshPendingMeetingRecoveries()
         }
         .onDisappear {
             viewModel.stopPermissionPolling()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            viewModel.refreshPermissions()
-            viewModel.refreshSpeechEngineSwitchAvailability()
-            Task { await viewModel.refreshCalendarNotificationAuthorization() }
+            viewModel.engine.refreshSpeechEngineSwitchAvailability()
+            guard AppFeatures.calendarEnabled,
+                rootViewModel.activeTab == .capture,
+                displayedCaptureWorkflow == .meetings,
+                !rootViewModel.isSearching
+            else { return }
+            Task {
+                await viewModel.refreshCalendarAccess()
+                await viewModel.refreshCalendarNotificationAuthorization()
+            }
         }
         .onAppear {
-            if requestedTab != nil {
+            if requestedTab != nil || requestedAnchor != nil {
+                openRequestedSettingsDestination(tab: requestedTab, anchor: requestedAnchor)
                 onRequestedTabConsumed()
             }
         }
         .onChange(of: requestedTabRevision) { _, _ in
-            if let requestedTab {
-                rootViewModel.open(tab: requestedTab)
+            if requestedTab != nil || requestedAnchor != nil {
+                openRequestedSettingsDestination(tab: requestedTab, anchor: requestedAnchor)
                 onRequestedTabConsumed()
             }
         }
@@ -225,24 +224,16 @@ struct SettingsView: View {
 
     // MARK: - Tabbed Shell
 
-    /// Top-of-panel header: tab bar on the left, search field on the right.
     /// Tab badges roll up the worst per-card status the user can act on.
     /// `.ok` / `.info` are intentionally silent on the badges — a
     /// permanent green dot would just be visual debt.
     private var settingsHeaderShell: some View {
-        HStack(spacing: DesignSystem.Spacing.md) {
+        SettingsHeaderLayout {
             SettingsTabBar(
                 activeTab: tabBindingExitingSearch,
                 tabBadges: tabBadges
             )
 
-            // The search field reserves a clickable width first; the tab bar —
-            // whose per-button `.fixedSize` already keeps its labels from
-            // wrapping — fills whatever remains. The previous arrangement gave
-            // the *tab bar* layout priority, so its `maxWidth: .infinity`
-            // segments ate the entire row even in wide windows, collapsing the
-            // search field to an icon-only stub with no hittable text area.
-            // Reserving the field's width keeps it usable at every size.
             SettingsSearchField(
                 query: $rootViewModel.searchQuery,
                 isFocused: $searchFieldFocused
@@ -276,21 +267,21 @@ struct SettingsView: View {
     private var tabBadges: [SettingsTab: SettingsStatusChip.Status] {
         var badges: [SettingsTab: SettingsStatusChip.Status] = [:]
 
-        var modesStatuses: [SettingsCardStatus?] = [
+        var captureStatuses: [SettingsCardStatus?] = [
             viewModel.microphoneGranted
                 ? SettingsCardStatus(.ok, label: "Granted")
                 : SettingsCardStatus(.required, label: "Permission required")
         ]
         if AppFeatures.meetingRecordingEnabled {
-            modesStatuses.append(meetingRecordingCardStatus)
+            captureStatuses.append(meetingRecordingCardStatus)
         }
-        if let badge = Self.attentionBadge(for: modesStatuses) {
-            badges[.modes] = badge
+        if let badge = Self.attentionBadge(for: captureStatuses) {
+            badges[.capture] = badge
         }
 
         if let badge = Self.attentionBadge(for: [
             engineSelectorCardStatus,
-            enginesModelsCardStatus
+            enginesModelsCardStatus,
         ]) {
             badges[.engine] = badge
         }
@@ -324,9 +315,58 @@ struct SettingsView: View {
     /// 3. Clear the search query — this also drops `isSearching` to
     ///    false. SwiftUI batches these so the user perceives one swap.
     private func handleSearchResultTap(_ entry: SettingsSearchEntry) {
-        pendingScrollTarget = entry.cardAnchor
+        if entry.tab == .capture, let section = captureSection(for: entry.cardAnchor) {
+            rootViewModel.activeCaptureWorkflow = section
+        }
+        expandAdvancedTranscriptionIfNeeded(anchor: entry.cardAnchor)
+        pendingScrollTarget = normalizedScrollAnchor(for: entry.cardAnchor, tab: entry.tab)
         rootViewModel.activeTab = entry.tab
         rootViewModel.clearSearch()
+    }
+
+    private func openRequestedSettingsDestination(tab: SettingsTab?, anchor: String?) {
+        let destinationTab = tab ?? rootViewModel.activeTab
+        if destinationTab == .capture, let anchor, let section = captureSection(for: anchor) {
+            rootViewModel.activeCaptureWorkflow = section
+        }
+        expandAdvancedTranscriptionIfNeeded(anchor: anchor)
+        if let anchor {
+            pendingScrollTarget = normalizedScrollAnchor(for: anchor, tab: destinationTab)
+        }
+        rootViewModel.open(tab: destinationTab)
+    }
+
+    private func normalizedScrollAnchor(for anchor: String, tab: SettingsTab) -> String {
+        guard tab == .capture, let section = captureSection(for: anchor) else {
+            return anchor
+        }
+        switch section {
+        case .dictation:
+            return "dictation"
+        case .transcription:
+            return "transcription"
+        case .meetings:
+            return "meeting"
+        }
+    }
+
+    private func expandAdvancedTranscriptionIfNeeded(anchor: String?) {
+        if anchor == SettingsSearchIndex.advancedTranscriptionAnchor {
+            advancedTranscriptionExpanded = true
+        }
+    }
+
+    private func captureSection(for anchor: String) -> SettingsCaptureWorkflow? {
+        if anchor.hasPrefix("dictation") {
+            return .dictation
+        }
+        if anchor.hasPrefix("transcription") {
+            return .transcription
+        }
+        if anchor.hasPrefix("meeting") {
+            return AppFeatures.meetingRecordingEnabled ? .meetings : nil
+        }
+        return nil
     }
 
     /// Hidden button that registers ⌘F as a focus shortcut. Lives in a
@@ -342,39 +382,241 @@ struct SettingsView: View {
         .accessibilityHidden(true)
     }
 
-    /// Modes tab — daily-ops config for the three product modes, plus the
-    /// Audio Input prerequisite that gates them. The legacy `headerCard`
-    /// "Workspace Controls" was eliminated (its stat chips are redundant
-    /// with Storage / Permissions / per-mode chips). The legacy `generalCard`
-    /// was split: "Show idle pill" lives on the Dictation card now;
-    /// Launch at Login + Menu Bar Only moved to the System Startup card.
-    /// The Calendar card was folded into Meeting Recording.
-    private var modesTabContent: some View {
+    /// Capture tab — daily-ops config for the three product workflows. The
+    /// shared microphone strip stays above the workflow picker because input is
+    /// a capture prerequisite, not a fourth mode.
+    private var captureTabContent: some View {
         scrollableTabBody {
-            audioInputCard.id("audio.input")
-            dictationCard.id("dictation")
-            transcriptionCard.id("transcription")
-            if AppFeatures.meetingRecordingEnabled {
-                meetingRecordingCard.id("meeting")
+            captureMicrophoneStrip.id("audio.input")
+            captureWorkflowSwitcher
+
+            Group {
+                switch displayedCaptureWorkflow {
+                case .dictation:
+                    dictationCard.id("dictation")
+                case .transcription:
+                    transcriptionCard.id("transcription")
+                case .meetings:
+                    if AppFeatures.meetingRecordingEnabled {
+                        meetingRecordingCard.id("meeting")
+                    }
+                }
+            }
+            .animation(DesignSystem.Animation.contentSwap, value: rootViewModel.activeCaptureWorkflow)
+        }
+    }
+
+    /// Engine tab — speech recognition stack, decomposed into cards so each
+    /// surface owns one decision the user makes:
+    ///
+    /// 1. `engineSelectorCard` — primary engine plus an Advanced disclosure
+    ///    for the optional recordings/files override
+    /// 2. `engineParakeetModelCard` — which Parakeet build? (Parakeet only —
+    ///    multilingual `v3`, English-only `v2`, or Unified)
+    /// 3. `engineNemotronModelCard` — which Nemotron build? (Nemotron only —
+    ///    multilingual vs English-only)
+    /// 4. `engineCohereModelCard` — GPU vs Neural Engine? (Cohere only)
+    /// 5. `engineLanguageCard` — which language? (Whisper only in Settings)
+    /// 6. `enginesModelsCard` — what's the local model state?
+    ///
+    /// Cards 2–5 appear for engines used by either route, so model/language
+    /// controls stay available when live speech and recordings differ.
+    private var engineTabContent: some View {
+        scrollableTabBody {
+            engineSelectorCard.id("engine.selector")
+            engineParakeetModelCard.id("engine.parakeetModel")
+            engineNemotronModelCard.id("engine.nemotronModel")
+            engineCohereModelCard.id("engine.cohereModel")
+            engineLanguageCard.id("engine.language")
+            enginesModelsCard.id("engine.models")
+        }
+        .alert(
+            modelDeletionAlertTitle,
+            isPresented: Binding(
+                get: { pendingModelDeletion != nil },
+                set: { if !$0 { pendingModelDeletion = nil } }
+            ),
+            presenting: pendingModelDeletion
+        ) { deletion in
+            Button("Cancel", role: .cancel) { pendingModelDeletion = nil }
+            Button("Delete", role: .destructive) { performModelDeletion(deletion) }
+        } message: { deletion in
+            Text(modelDeletionMessage(for: deletion))
+        }
+        .alert(
+            speechEngineSwitchConfirmationTitle,
+            isPresented: Binding(
+                get: { viewModel.engine.pendingSpeechEngineSwitchConfirmation != nil },
+                set: { if !$0 { viewModel.engine.cancelPendingSpeechEngineSwitchConfirmation() } }
+            ),
+            presenting: viewModel.engine.pendingSpeechEngineSwitchConfirmation
+        ) { engine in
+            Button("Cancel", role: .cancel) {
+                viewModel.engine.cancelPendingSpeechEngineSwitchConfirmation()
+            }
+            Button("Switch to \(engine.displayName)") {
+                withAnimation(DesignSystem.Animation.contentSwap) {
+                    viewModel.engine.confirmPendingSpeechEngineSwitch()
+                }
+            }
+        } message: { engine in
+            Text(speechEngineSwitchConfirmationMessage(for: engine))
+        }
+    }
+
+    /// A downloaded model awaiting delete confirmation. `parakeet` and
+    /// `nemotron` carry the specific build; Whisper deletion follows the
+    /// configured Whisper variant from `EngineSettingsViewModel.deleteWhisperModel()`,
+    /// so the alert copy stays variant-agnostic here.
+    private enum PendingModelDeletion: Identifiable, Equatable {
+        case parakeet(ParakeetModelVariant)
+        case nemotron(NemotronModelVariant)
+        case whisper
+        case cohere
+
+        var id: String {
+            switch self {
+            case .parakeet(let variant): "parakeet-\(variant.rawValue)"
+            case .nemotron(let variant): "nemotron-\(variant.rawValue)"
+            case .whisper: "whisper"
+            case .cohere: "cohere"
             }
         }
     }
 
-    /// Engine tab — speech recognition stack, decomposed into three cards
-    /// so each surface owns one decision the user makes:
-    ///
-    /// 1. `engineSelectorCard` — which engine? (Parakeet vs Whisper)
-    /// 2. `engineLanguageCard` — which language? (Whisper only — Parakeet
-    ///    auto-detects from its 25 supported European languages)
-    /// 3. `enginesModelsCard` — what's the local model state?
-    ///
-    /// Sub-VM split (`EngineSettingsViewModel`) lands in a later commit;
-    /// the cards keep reading from `viewModel` for now.
-    private var engineTabContent: some View {
-        scrollableTabBody {
-            engineSelectorCard.id("engine.selector")
-            engineLanguageCard.id("engine.language")
-            enginesModelsCard.id("engine.models")
+    private struct PendingMeetingAudioRetention: Identifiable, Equatable {
+        let retention: MeetingAudioRetention
+
+        var id: String { retention.configurationValue }
+    }
+
+    private func modelLifecycle(for key: SpeechEngineVariantKey) -> SpeechEngineModelLifecycle {
+        SpeechEngineCapabilityRegistry.capabilities(for: key).modelLifecycle
+    }
+
+    private func parakeetModelLifecycle(for variant: ParakeetModelVariant) -> SpeechEngineModelLifecycle {
+        modelLifecycle(for: .parakeet(variant))
+    }
+
+    private func nemotronModelLifecycle(for variant: NemotronModelVariant) -> SpeechEngineModelLifecycle {
+        modelLifecycle(for: .nemotron(variant))
+    }
+
+    private func nemotronUsesFixedLanguage(_ variant: NemotronModelVariant) -> Bool {
+        SpeechEngineCapabilityRegistry.capabilities(for: .nemotron(variant))
+            .supportedLanguages.mode == .fixed
+    }
+
+    private var whisperModelLifecycle: SpeechEngineModelLifecycle {
+        modelLifecycle(for: .whisper(viewModel.engine.whisperModelVariant))
+    }
+
+    private var cohereModelLifecycle: SpeechEngineModelLifecycle {
+        modelLifecycle(for: .cohere)
+    }
+
+    private func approximateDownloadSize(
+        for lifecycle: SpeechEngineModelLifecycle,
+        fallback: String
+    ) -> String {
+        lifecycle.approximateDownloadSize ?? fallback
+    }
+
+    private func sentenceDownloadSize(
+        for lifecycle: SpeechEngineModelLifecycle,
+        fallback: String
+    ) -> String {
+        guard let size = lifecycle.approximateDownloadSize else {
+            return fallback
+        }
+        if size.hasPrefix("~") {
+            return "about \(size.dropFirst())"
+        }
+        return size
+    }
+
+    private func sentenceStartDownloadSize(
+        for lifecycle: SpeechEngineModelLifecycle,
+        fallback: String
+    ) -> String {
+        let size = sentenceDownloadSize(for: lifecycle, fallback: fallback)
+        guard let first = size.first else { return size }
+        return first.uppercased() + String(size.dropFirst())
+    }
+
+    /// Names the model in the alert title; falls back to a generic title once
+    /// the alert is dismissed and `pendingModelDeletion` is nil.
+    private var modelDeletionAlertTitle: String {
+        switch pendingModelDeletion {
+        case .parakeet(let variant): "Delete \(parakeetModelLifecycle(for: variant).modelName)?"
+        case .nemotron(let variant): "Delete \(nemotronModelLifecycle(for: variant).modelName)?"
+        case .whisper: "Delete the Whisper model?"
+        case .cohere: "Delete \(cohereModelLifecycle.modelName)?"
+        case nil: "Delete this model?"
+        }
+    }
+
+    private func modelDeletionMessage(for deletion: PendingModelDeletion) -> String {
+        switch deletion {
+        case .parakeet(let variant):
+            let lifecycle = parakeetModelLifecycle(for: variant)
+            let size = approximateDownloadSize(for: lifecycle, fallback: variant.approximateDownloadSize)
+            return "This frees \(size). You can download \(lifecycle.modelName) again at any time."
+        case .nemotron(let variant):
+            let lifecycle = nemotronModelLifecycle(for: variant)
+            let size = approximateDownloadSize(for: lifecycle, fallback: variant.approximateDownloadSize)
+            return "This frees \(size). You can download \(lifecycle.modelName) again at any time."
+        case .whisper:
+            return "This removes the configured Whisper model download from this Mac. You can download it again at any time."
+        case .cohere:
+            let lifecycle = cohereModelLifecycle
+            let size = sentenceDownloadSize(for: lifecycle, fallback: "about 2.1 GB")
+            return "This frees \(size). You can download \(lifecycle.modelName) again at any time."
+        }
+    }
+
+    private func performModelDeletion(_ deletion: PendingModelDeletion) {
+        pendingModelDeletion = nil
+        Task { @MainActor in
+            let availability = await viewModel.engine.refreshSpeechEngineSwitchAvailabilityNow()
+            guard availability == .available else {
+                viewModel.engine.speechEngineError =
+                    EngineSettingsViewModel.speechEngineSwitchUnavailableMessage(for: availability)
+                return
+            }
+            switch deletion {
+            case .parakeet(let variant):
+                viewModel.engine.deleteParakeetVariant(variant)
+            case .nemotron(let variant):
+                viewModel.engine.deleteNemotronVariant(variant)
+            case .whisper:
+                viewModel.engine.deleteWhisperModel()
+            case .cohere:
+                viewModel.engine.deleteCohereModel()
+            }
+        }
+    }
+
+    private var speechEngineSwitchConfirmationTitle: String {
+        guard let engine = viewModel.engine.pendingSpeechEngineSwitchConfirmation else {
+            return "Switch speech engine?"
+        }
+        return "Switch to \(engine.displayName)?"
+    }
+
+    private func speechEngineSwitchConfirmationMessage(for engine: SpeechEnginePreference) -> String {
+        switch engine {
+        case .nemotron:
+            return "Nemotron is a Beta streaming engine. It can improve live preview responsiveness, but quality varies by language and audio. Dictation, file transcription, and meetings pause until the switch finishes."
+        case .whisper:
+            if viewModel.engine.whisperHasBeenOptimized {
+                return "Whisper may take a moment to load. Dictation, file transcription, and meetings pause until the switch finishes."
+            }
+            return "Preparing Whisper can take several minutes the first time while Core ML optimizes it for this Mac. Dictation, file transcription, and meetings pause until the switch finishes."
+        case .parakeet:
+            return "Switching back to Parakeet reloads the speech engine. Dictation, file transcription, and meetings pause until the switch finishes."
+        case .cohere:
+            return "Cohere is a local batch engine. It records first and transcribes after you stop, with no live preview, word timestamps, speaker labels, or auto language detection. Dictation, file transcription, and meetings pause until the switch finishes."
         }
     }
 
@@ -385,17 +627,6 @@ struct SettingsView: View {
     private var aiTabContent: some View {
         scrollableTabBody {
             aiProviderCard.id("ai.provider")
-            aiAssistantCard.id("ai.assistant")
-        }
-    }
-
-    private var aiAssistantCard: some View {
-        SettingsCard(
-            title: "AI Assistant",
-            subtitle: "Hold a hotkey to invoke AI on selected text or your voice.",
-            icon: "sparkles"
-        ) {
-            AIAssistantSettingsView(viewModel: aiAssistantSettingsViewModel)
         }
     }
 
@@ -412,6 +643,22 @@ struct SettingsView: View {
             onboardingCard.id("system.onboarding")
             aboutCard.id("system.about")
             resetCleanupCard.id("system.reset")
+        }
+        .alert(
+            "Remove meeting audio automatically?",
+            isPresented: Binding(
+                get: { pendingMeetingAudioRetention != nil },
+                set: { if !$0 { pendingMeetingAudioRetention = nil } }
+            ),
+            presenting: pendingMeetingAudioRetention
+        ) { pending in
+            Button("Cancel", role: .cancel) { pendingMeetingAudioRetention = nil }
+            Button("Enable Auto-Removal", role: .destructive) {
+                viewModel.confirmMeetingAudioRetentionChange(pending.retention)
+                pendingMeetingAudioRetention = nil
+            }
+        } message: { pending in
+            Text(meetingAudioRetentionConfirmationMessage(for: pending.retention))
         }
     }
 
@@ -458,101 +705,180 @@ struct SettingsView: View {
             subtitle: "Choose how MacParakeet looks across app windows.",
             icon: "circle.lefthalf.filled"
         ) {
-            SettingsRow(
-                title: "Theme",
-                detail: viewModel.appAppearanceMode.detail
-            ) {
-                Picker("Theme", selection: $viewModel.appAppearanceMode) {
-                    ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
-                        Text(mode.displayTitle).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 260)
-                .accessibilityHint("Choose whether MacParakeet follows macOS or uses a fixed light or dark appearance.")
-            }
-        }
-    }
-
-    // MARK: - Audio Input
-
-    private var audioInputCard: some View {
-        SettingsCard(
-            title: "Audio Input",
-            subtitle: "Choose the microphone used for dictation and meetings.",
-            icon: "mic",
-            status: viewModel.microphoneGranted
-                ? SettingsCardStatus(.ok, label: "Granted")
-                : SettingsCardStatus(.required, label: "Permission required")
-        ) {
             VStack(spacing: DesignSystem.Spacing.md) {
-                HStack(alignment: .center) {
-                    rowText(
-                        title: "Microphone",
-                        detail: viewModel.selectedMicrophoneStatusText
-                    )
-                    Spacer(minLength: DesignSystem.Spacing.md)
-                    HStack(spacing: DesignSystem.Spacing.sm) {
-                        Picker("Microphone", selection: $viewModel.selectedMicrophoneDeviceUID) {
-                            Text("System Default").tag(SettingsViewModel.systemDefaultMicrophoneSelection)
-                            ForEach(viewModel.microphoneDeviceOptions) { device in
-                                Text(device.displayName).tag(device.uid)
-                                    .disabled(!device.isAvailable)
-                            }
+                SettingsRow(
+                    title: "Theme",
+                    detail: viewModel.appAppearanceMode.detail
+                ) {
+                    Picker("Theme", selection: $viewModel.appAppearanceMode) {
+                        ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
                         }
-                        .labelsHidden()
-                        .frame(minWidth: 220, idealWidth: 260, maxWidth: 320)
-
-                        Button {
-                            viewModel.refreshMicrophoneDevices()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .parakeetAction(.secondary)
-                        .help("Refresh microphones")
-                        .accessibilityLabel("Refresh microphones")
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 260)
+                    .accessibilityHint("Choose whether MacParakeet follows macOS or uses a fixed light or dark appearance.")
                 }
 
                 Divider()
 
-                HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
-                    microphoneTestStatus
-                    Spacer(minLength: DesignSystem.Spacing.md)
-                    Button {
-                        switch viewModel.microphoneTestState {
-                        case .testing:
-                            viewModel.cancelMicrophoneTest()
-                        default:
-                            viewModel.testSelectedMicrophone()
-                        }
-                    } label: {
-                        Label(
-                            viewModel.microphoneTestState == .testing ? "Stop Test" : "Test Input",
-                            systemImage: viewModel.microphoneTestState == .testing ? "stop.fill" : "waveform"
-                        )
-                    }
-                    .parakeetAction(.primaryProminent)
-                    .disabled(!viewModel.microphoneGranted && viewModel.microphoneTestState != .testing)
-                }
+                settingsToggleRow(
+                    title: "Show Discover in the sidebar",
+                    detail: "When off, the Discover card is hidden and its feed is not requested.",
+                    isOn: $viewModel.showDiscover
+                )
             }
         }
     }
 
-    private var microphoneTestStatus: some View {
-        HStack(spacing: DesignSystem.Spacing.sm) {
-            microphoneLevelMeter(level: viewModel.microphoneTestLevel)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(microphoneTestTitle)
-                    .font(DesignSystem.Typography.body)
-                Text(microphoneTestDetail)
-                    .font(DesignSystem.Typography.caption)
-                    .foregroundStyle(microphoneTestDetailColor)
-                    .lineLimit(2)
-            }
+    // MARK: - Capture
+
+    private var availableCaptureSections: [SettingsCaptureWorkflow] {
+        SettingsCaptureWorkflow.allCases.filter { section in
+            section != .meetings || AppFeatures.meetingRecordingEnabled
         }
     }
+
+    private var displayedCaptureWorkflow: SettingsCaptureWorkflow {
+        if availableCaptureSections.contains(rootViewModel.activeCaptureWorkflow) {
+            return rootViewModel.activeCaptureWorkflow
+        }
+        return .dictation
+    }
+
+    private var captureMicrophoneStrip: some View {
+        VStack(spacing: DesignSystem.Spacing.md) {
+            SettingsMicrophoneHeader(
+                microphoneGranted: viewModel.microphoneGranted,
+                statusText: viewModel.selectedMicrophoneStatusText
+            ) {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    if !viewModel.microphoneGranted {
+                        microphonePermissionActionButton
+                    }
+
+                    Picker("Microphone", selection: $viewModel.selectedMicrophoneDeviceUID) {
+                        Text("System Default").tag(SettingsViewModel.systemDefaultMicrophoneSelection)
+                        ForEach(viewModel.microphoneDeviceOptions) { device in
+                            Text(device.displayName).tag(device.uid)
+                                .disabled(!device.isAvailable)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(minWidth: 160, idealWidth: 220, maxWidth: 280)
+
+                    Button {
+                        viewModel.refreshMicrophoneDevices()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .parakeetAction(.secondary)
+                    .help("Refresh microphones")
+                    .accessibilityLabel("Refresh microphones")
+                }
+            }
+
+            Divider()
+
+            HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    microphoneLevelMeter(level: viewModel.microphoneTestLevel)
+                    Text(microphoneTestTitle)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(microphoneTestDetailColor)
+                        .lineLimit(1)
+                        .frame(minWidth: 82, alignment: .leading)
+                }
+
+                Spacer()
+
+                Button {
+                    switch viewModel.microphoneTestState {
+                    case .testing:
+                        viewModel.cancelMicrophoneTest()
+                    default:
+                        viewModel.testSelectedMicrophone()
+                    }
+                } label: {
+                    Label(
+                        viewModel.microphoneTestState == .testing ? "Stop" : "Test Input",
+                        systemImage: viewModel.microphoneTestState == .testing ? "stop.fill" : "waveform"
+                    )
+                }
+                .parakeetAction(.primaryProminent)
+                .disabled(!viewModel.microphoneGranted && viewModel.microphoneTestState != .testing)
+                .help(microphoneTestDetail)
+            }
+        }
+        .padding(.horizontal, DesignSystem.Spacing.lg)
+        .padding(.vertical, DesignSystem.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: DesignSystem.Layout.cardCornerRadius)
+                .fill(DesignSystem.Colors.cardBackground)
+                .cardShadow(DesignSystem.Shadows.cardRest)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignSystem.Layout.cardCornerRadius)
+                .strokeBorder(DesignSystem.Colors.border.opacity(0.6), lineWidth: 0.5)
+        )
+    }
+
+    private var captureWorkflowSwitcher: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            Text("Capture workflow")
+                .font(DesignSystem.Typography.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: DesignSystem.Spacing.sm) {
+                ForEach(availableCaptureSections) { section in
+                    captureWorkflowButton(section)
+                }
+            }
+        }
+        .id("capture.workflow")
+    }
+
+    private func captureWorkflowButton(_ section: SettingsCaptureWorkflow) -> some View {
+        let isActive = section == displayedCaptureWorkflow
+        return Button {
+            rootViewModel.activeCaptureWorkflow = section
+        } label: {
+            HStack(spacing: DesignSystem.Spacing.sm) {
+                Image(systemName: section.systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isActive ? DesignSystem.Colors.accent : DesignSystem.Colors.textTertiary)
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+
+                Text(section.title)
+                    .font(DesignSystem.Typography.body.weight(.semibold))
+                    .foregroundStyle(isActive ? DesignSystem.Colors.textPrimary : DesignSystem.Colors.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .background(
+                RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
+                    .fill(isActive ? DesignSystem.Colors.accentLight : DesignSystem.Colors.cardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
+                    .strokeBorder(
+                        isActive ? DesignSystem.Colors.accent.opacity(0.75) : DesignSystem.Colors.border.opacity(0.55),
+                        lineWidth: isActive ? 1 : 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(section.title)
+        .accessibilityHint("Shows settings for this capture workflow")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    // MARK: - Microphone Helpers
 
     private var microphoneTestTitle: String {
         switch viewModel.microphoneTestState {
@@ -570,7 +896,11 @@ struct SettingsView: View {
     private var microphoneTestDetail: String {
         switch viewModel.microphoneTestState {
         case .idle:
-            return viewModel.microphoneGranted ? "Run a short level check before recording." : "Grant microphone permission before testing."
+            return viewModel.microphoneGranted
+                ? "Run a short level check before recording."
+                : viewModel.microphoneStatus == .notDetermined
+                    ? "Grant microphone access to test input. File transcription does not need it."
+                    : "Open System Settings → Privacy & Security → Microphone, then try again."
         case .testing:
             return "Speak into the selected microphone."
         case .succeeded:
@@ -615,7 +945,7 @@ struct SettingsView: View {
     private var startupCard: some View {
         settingsCard(
             title: "Startup",
-            subtitle: "How MacParakeet shows up on your Mac at sign-in.",
+            subtitle: "How MacParakeet starts and where it appears on your Mac.",
             icon: "power"
         ) {
             VStack(spacing: DesignSystem.Spacing.md) {
@@ -645,15 +975,37 @@ struct SettingsView: View {
                 Divider()
 
                 settingsToggleRow(
+                    title: "Hide menu bar icon",
+                    detail: "Remove MacParakeet from the menu bar. The Dock icon stays available.",
+                    isOn: Binding(
+                        get: { !viewModel.showMenuBarIcon },
+                        set: { viewModel.setMenuBarIconHidden($0) }
+                    )
+                )
+
+                Divider()
+
+                settingsToggleRow(
                     title: "Menu bar only mode",
                     detail: "Hide the Dock icon and run from the menu bar only.",
-                    isOn: $viewModel.menuBarOnlyMode
+                    isOn: Binding(
+                        get: { viewModel.menuBarOnlyMode },
+                        set: { viewModel.setMenuBarOnlyMode($0) }
+                    )
                 )
             }
         }
     }
 
     // MARK: - Dictation
+
+    private var liveDictationPreviewDetail: String {
+        if viewModel.engine.speechEnginePreference == .cohere {
+            return "Cohere is batch-only, so preview stays off until transcription finishes."
+        }
+
+        return "Shows a running transcript above the dictation pill as you speak. Parakeet and Nemotron support preview; Whisper shows text only when you finish."
+    }
 
     private var dictationCard: some View {
         settingsCard(
@@ -711,7 +1063,54 @@ struct SettingsView: View {
                     }
                 }
 
-                if !viewModel.hotkeyTrigger.isDisabled || !viewModel.pushToTalkHotkeyTrigger.isDisabled {
+                Divider()
+
+                DisclosureGroup {
+                    VStack(spacing: DesignSystem.Spacing.md) {
+                        Text("Both shortcuts stay active, so you can switch keyboards without changing settings.")
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        transcriptionHotkeyRow(
+                            title: "Push to talk",
+                            detail: "Hold to dictate, release to stop.",
+                            surface: .alternatePushToTalk,
+                            trigger: $viewModel.alternatePushToTalkHotkeyTrigger
+                        )
+                        Divider()
+                        transcriptionHotkeyRow(
+                            title: "Hands-free mode",
+                            detail: HotkeyTrigger.isSharedDictationGesture(
+                                handsFree: viewModel.alternateHandsFreeHotkeyTrigger,
+                                pushToTalk: viewModel.alternatePushToTalkHotkeyTrigger
+                            )
+                                ? "Double-tap to start; tap a configured hands-free shortcut to stop."
+                                : "Tap to start; tap a configured hands-free shortcut to stop.",
+                            surface: .alternateHandsFree,
+                            trigger: $viewModel.alternateHandsFreeHotkeyTrigger
+                        )
+                    }
+                    .padding(.top, DesignSystem.Spacing.sm)
+                } label: {
+                    rowText(title: "Additional shortcuts", detail: additionalShortcutsDetail)
+                }
+
+                Divider()
+
+                transcriptionHotkeyRow(
+                    title: "AI-polished dictation",
+                    detail: aiPolishHotkeyDetail,
+                    surface: .dictationAIPolish,
+                    trigger: $viewModel.dictationAIPolishHotkeyTrigger,
+                    setupAction: llmSettingsViewModel.isAIFormatterAvailable
+                        ? nil
+                        : ("Set up AI", { openRequestedSettingsDestination(tab: .ai, anchor: "ai.provider") })
+                )
+
+                if !viewModel.hotkeyTrigger.isDisabled
+                    || !viewModel.pushToTalkHotkeyTrigger.isDisabled
+                    || !viewModel.dictationAIPolishHotkeyTrigger.isDisabled
+                {
                     Divider()
 
                     dictationModeGuide
@@ -731,11 +1130,99 @@ struct SettingsView: View {
 
                 Divider()
 
+                HStack(alignment: .center) {
+                    rowText(
+                        title: "Pill position",
+                        detail: "Screen edge for the dictation pill and live preview."
+                    )
+                    Spacer(minLength: DesignSystem.Spacing.md)
+                    Picker("Pill position", selection: $viewModel.dictationOverlayPlacement) {
+                        ForEach(DictationOverlayPlacement.allCases, id: \.self) { placement in
+                            Text(placement.displayTitle).tag(placement)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+
+                Divider()
+
                 settingsToggleRow(
-                    title: "Pause media while dictating",
-                    detail: "Pauses playing media during dictation and resumes it when capture stops.",
+                    title: "Live transcript preview",
+                    detail: liveDictationPreviewDetail,
                     isBeta: true,
-                    isOn: $viewModel.pauseMediaDuringDictation
+                    // Animate via the binding so only this toggle's state change
+                    // animates the sub-row reveal/reflow — not a blanket
+                    // container animation that could catch unrelated controls.
+                    isOn: $viewModel.showLiveDictationPreview.animation(.easeInOut(duration: 0.2))
+                )
+
+                if viewModel.showLiveDictationPreview {
+                    Divider()
+                    HStack(alignment: .center) {
+                        rowText(
+                            title: "Preview text size",
+                            detail: "Text size for the live transcript preview."
+                        )
+                        Spacer(minLength: DesignSystem.Spacing.md)
+                        Picker("Preview text size", selection: $viewModel.dictationPreviewTextSize) {
+                            ForEach(DictationPreviewTextSize.allCases, id: \.self) { size in
+                                Text(size.displayTitle).tag(size)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+                    Divider()
+                    settingsToggleRow(
+                        title: "AI cleanup in preview",
+                        detail: "Polishes the live preview with your AI provider as you speak. Only changes what you see while dictating. Paid providers use extra tokens.",
+                        isBeta: true,
+                        isOn: $viewModel.liveBubbleCleanupEnabled
+                    )
+                }
+
+                Divider()
+                HStack(alignment: .center) {
+                    rowText(
+                        title: "Undo window",
+                        detail: "How long cancel waits before discarding a dictation."
+                    )
+                    Spacer(minLength: DesignSystem.Spacing.md)
+                    Picker("Undo window", selection: $viewModel.dictationUndoCountdown) {
+                        ForEach(DictationUndoCountdown.allCases, id: \.self) { countdown in
+                            Text(countdown.displayTitle).tag(countdown)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Escape cancels dictation",
+                    detail: "Press Escape to cancel a dictation in progress. Turn this off if another app needs Escape while you dictate.",
+                    isOn: $viewModel.escapeCancelsDictation
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Preserve discarded dictations",
+                    detail: "Keeps canceled dictations in History instead of deleting them. They are never pasted. Needs Save dictation history; audio is kept only when Save audio recordings is on.",
+                    isOn: $viewModel.preserveDiscardedDictations
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Smart formatting",
+                    detail: "Convert spoken numbers, currency, dates, times, symbols, and punctuation commands to their written form — instantly, on every dictation. ($25, June 2nd, 3:30 PM, 50%, #standup)",
+                    isOn: $viewModel.smartFormattingEnabled
                 )
 
                 Divider()
@@ -770,30 +1257,63 @@ struct SettingsView: View {
                 Divider()
 
                 settingsToggleRow(
+                    title: "Instant dictation",
+                    detail: "Keeps the mic ready so dictation starts faster and catches your first words. macOS shows the mic indicator while this is on. Paused for Bluetooth mics such as AirPods to protect playback quality.",
+                    isBeta: true,
+                    isOn: $viewModel.instantDictationEnabled
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Pause media while dictating",
+                    detail: "Pauses playing media while you dictate and resumes it when you stop. On speakers, a moment of audio can reach the mic before the pause takes effect; headphones avoid this.",
+                    isBeta: true,
+                    isOn: $viewModel.pauseMediaDuringDictation
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Play sounds when dictation starts and stops",
+                    detail: "Plays a short cue when the mic opens and another when it closes, so you know when to speak. Follows the macOS sound effects setting. On speakers, the mic can pick up the cues; use headphones to keep them out of saved audio.",
+                    isOn: Binding(
+                        get: { viewModel.playDictationCaptureSounds },
+                        set: { isOn in
+                            viewModel.playDictationCaptureSounds = isOn
+                            if isOn { SoundManager.shared.play(.recordStart) }
+                        }
+                    )
+                )
+
+                Divider()
+
+                if viewModel.playDictationCaptureSounds {
+                    DictationSoundSettingsSection(controller: SoundManager.shared.dictationSounds)
+                    Divider()
+                }
+
+                settingsToggleRow(
+                    title: "Allow dictation control from links",
+                    detail: "Let links start, stop, or toggle dictation. Any app or website can send these links while enabled. Only enable this for automations you trust.",
+                    isOn: $viewModel.dictationURLControlEnabled
+                )
+
+                Divider()
+
+                settingsToggleRow(
                     title: "Keep dictation on clipboard",
-                    detail: "Leaves the same text MacParakeet pastes on the clipboard, useful when remote desktops need a manual ⌘V.",
+                    detail: "Leaves a copy of the pasted text on the clipboard, which helps when a remote desktop needs a manual ⌘V.",
                     isOn: $viewModel.keepDictationOnClipboard
                 )
 
                 Divider()
 
                 settingsToggleRow(
-                    title: "Live streaming transcript bubble",
-                    detail: "Shows a live preview of your speech above the dictation pill as you speak.",
-                    isBeta: true,
-                    isOn: $viewModel.streamingOverlayEnabled
+                    title: "Streaming cursor",
+                    detail: "Types the finished transcript into the app instead of pasting it all at once. Multi-line results still paste, and so does everything when Reduce Motion is on. Undo (⌘Z) may remove typed text in several steps.",
+                    isOn: $viewModel.dictationStreamingCursorEnabled
                 )
-
-                if viewModel.streamingOverlayEnabled {
-                    Divider()
-
-                    settingsToggleRow(
-                        title: "AI cleanup in bubble",
-                        detail: "Applies a fast AI polish pass to the live preview text as you speak.",
-                        isBeta: true,
-                        isOn: $viewModel.liveBubbleCleanupEnabled
-                    )
-                }
             }
         }
     }
@@ -832,6 +1352,31 @@ struct SettingsView: View {
 
                 Divider()
 
+                settingsToggleRow(
+                    title: "Show floating meeting controls",
+                    detail: "Shows the small recording pill while a meeting is active. Turn this off to control recording from the menu bar, hotkey, or Meetings tab.",
+                    isOn: $viewModel.showMeetingRecordingPill
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Open app when meeting ends",
+                    detail: "Brings MacParakeet forward showing the transcript when a recording finishes. Turn this off to keep working — the meeting saves to your library in the background.",
+                    isOn: $viewModel.openAppAfterMeetingEnd
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Notify when transcript is ready",
+                    detail: "Plays a chime and shows a notification when a meeting finishes transcribing in the background. Applies only when Open app when meeting ends is off.",
+                    isOn: $viewModel.notifyOnMeetingEnd
+                )
+                .disabled(viewModel.openAppAfterMeetingEnd)
+
+                Divider()
+
                 HStack(alignment: .center) {
                     rowText(
                         title: "Audio sources",
@@ -846,6 +1391,85 @@ struct SettingsView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(minWidth: 220, idealWidth: 260, maxWidth: 320)
+                }
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Allow recording control from links",
+                    detail: "Let links start, stop, pause, or resume meetings. Any app or website can send these links while enabled. Only enable this for automations you trust.",
+                    isOn: $viewModel.meetingURLControlEnabled
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Start meetings muted",
+                    detail: "Begin recording with your microphone off. Unmute from the meeting panel when you want to speak. System-audio-only capture ignores this. Changes apply to your next recording.",
+                    isOn: $viewModel.startMeetingsMuted
+                )
+                .disabled(!viewModel.meetingAudioSourceMode.capturesMicrophone)
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Live transcription during recording",
+                    detail: "Show a transcript as you record. Turn off to reduce processing during meetings; "
+                        + "the full transcript is still created after you stop. Changes apply to your next recording.",
+                    isOn: $viewModel.meetingLiveTranscriptionEnabled
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Speaker detection",
+                    detail: AppFeatures.isVoiceProfilesAvailable()
+                        ? "Split captured system audio into other speakers after recording when audio is clear."
+                        : "Automatically label up to eight other speakers in system audio after recording. "
+                            + "Your microphone stays labeled Me.",
+                    isOn: $viewModel.meetingSpeakerDiarization
+                )
+
+                // The toggle is gated twice over — the feature must be
+                // available, and speaker detection on, since without clusters
+                // there is nothing to remember.
+                if AppFeatures.isVoiceProfilesAvailable(), viewModel.meetingSpeakerDiarization {
+                    rememberSpeakersRow
+                }
+
+                // The management row answers to the flag *or* to voices being
+                // stored. A build where the flag is off can still be sitting on
+                // voices enrolled while it was on — a DEBUG session with
+                // `--enable-voice-profiles`, then a normal launch — and
+                // biometric data with no way to delete it is the one outcome
+                // this feature must never produce. Someone with neither sees no
+                // administration row for a feature they do not have.
+                if AppFeatures.isVoiceProfilesAvailable()
+                    || voiceProfilesViewModel.hasEnrolledVoices
+                {
+                    voiceProfilesManagementRow
+                }
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Also save meetings to a folder",
+                    detail: "MacParakeet always keeps the complete meeting in its library. Turn this on to also save a copy, in the format you choose, to a folder.",
+                    isOn: $viewModel.meetingAutoSave
+                )
+
+                if viewModel.meetingAutoSave {
+                    meetingAutoSaveOptionsView
+                }
+
+                // Recording reminders, calendar start, and activity stop share
+                // a subsection. Each feature flag independently exposes it.
+                if AppFeatures.calendarEnabled || AppFeatures.meetingAutoStopEnabled
+                    || AppFeatures.meetingActivityDetectionEnabled
+                {
+                    Divider()
+
+                    meetingAutomationSection
                 }
 
                 if viewModel.pendingMeetingRecoveryCount > 0 {
@@ -865,129 +1489,195 @@ struct SettingsView: View {
                         .parakeetAction(.secondary)
                     }
                 }
-
-                Divider()
-
-                settingsToggleRow(
-                    title: "Auto-save meetings to disk",
-                    detail: "Automatically write a file to the chosen folder after every meeting recording completes.",
-                    isOn: $viewModel.meetingAutoSave
-                )
-
-                if viewModel.meetingAutoSave {
-                    meetingAutoSaveOptionsView
-                }
-
-                if AppFeatures.calendarEnabled {
-                    Divider()
-
-                    // Calendar section folded in from the legacy standalone
-                    // `calendarCard`. Calendar is meeting-only — folding it
-                    // here removes a card without losing any controls.
-                    meetingCalendarSection
-                }
             }
         }
     }
 
     /// Header status chip for the Meeting Recording card. Surfaces the
-    /// screen-recording-permission state since system audio capture is
-    /// gated on it.
+    /// screen-recording-permission state only when the selected meeting source
+    /// mode captures system audio.
     private var meetingRecordingCardStatus: SettingsCardStatus? {
         SettingsStatusRules.meetingRecordingCardStatus(
             meetingRecordingEnabled: AppFeatures.meetingRecordingEnabled,
-            screenRecordingGranted: viewModel.screenRecordingGranted
+            screenRecordingGranted: viewModel.screenRecordingGranted,
+            meetingAudioSourceMode: viewModel.meetingAudioSourceMode
         )
     }
 
-    /// Calendar auto-start controls, rendered inline within the Meeting
-    /// Recording card after the auto-save section. Visually demoted to a
-    /// section heading so it reads as part of meeting setup.
-    private var meetingCalendarSection: some View {
-        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+    /// Independent meeting reminders and automation controls: prompt-only
+    /// activity detection (ADR-024), calendar start (ADR-017), and activity
+    /// stop (ADR-023). Any enabled feature flag renders this subsection.
+    private var meetingAutomationSection: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
             HStack(spacing: 6) {
-                Image(systemName: "calendar")
+                Image(systemName: "clock.arrow.circlepath")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text("Calendar auto-start")
+                Text("Reminders and automation")
                     .font(DesignSystem.Typography.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
 
-            CalendarSettingsView(viewModel: viewModel)
-        }
-    }
-
-    private var meetingAutoSaveOptionsView: some View {
-        VStack(spacing: DesignSystem.Spacing.sm) {
-            autoSaveOptions(
-                format: $viewModel.meetingAutoSaveFormat,
-                folderPath: viewModel.meetingAutoSaveFolderPath,
-                formatDetail: "File format for saved meetings.",
-                panelMessage: "Select a folder for auto-saved meeting recordings",
-                resetHelp: "Reset to the default folder (~/Documents/MacParakeet/Meetings)",
-                onChooseFolder: { viewModel.chooseMeetingAutoSaveFolder(url: $0) },
-                onResetFolder: { viewModel.resetMeetingAutoSaveFolder() }
-            )
-
-            if viewModel.meetingAutoSaveFormat == .md || viewModel.meetingAutoSaveFormat == .txt {
-                Divider()
+            if AppFeatures.meetingActivityDetectionEnabled {
                 settingsToggleRow(
-                    title: "Include timestamps",
-                    detail: "Prefix each segment with its time in the recording.",
-                    isOn: $viewModel.meetingAutoSaveIncludeTimestamps
+                    title: "Remind me to record meetings",
+                    detail:
+                        "Offers to record calls in supported meeting apps and Google Meet, Zoom, or Teams browser tabs. Browser detection uses Accessibility access. Recording starts only when you choose Record.",
+                    isBeta: true,
+                    isOn: Binding(
+                        get: { viewModel.meetingActivityDetectionMode != .off },
+                        set: { viewModel.meetingActivityDetectionMode = $0 ? .prompt : .off }
+                    )
                 )
-                Divider()
+            }
+
+            if AppFeatures.calendarEnabled {
+                if AppFeatures.meetingActivityDetectionEnabled { Divider() }
+                CalendarSettingsView(viewModel: viewModel)
+            }
+
+            if AppFeatures.meetingAutoStopEnabled {
+                if AppFeatures.calendarEnabled || AppFeatures.meetingActivityDetectionEnabled {
+                    Divider()
+                }
+
                 settingsToggleRow(
-                    title: "Include speaker labels",
-                    detail: "Show speaker names when speaker detection is enabled.",
-                    isOn: $viewModel.meetingAutoSaveIncludeSpeakers
-                )
-                Divider()
-                settingsToggleRow(
-                    title: "Include metadata header",
-                    detail: "Add duration, date, and source info at the top of the file.",
-                    isOn: $viewModel.meetingAutoSaveIncludeMetadata
+                    title: "Stop recording automatically",
+                    detail: "Stops when the meeting app quits, or when both your microphone and system audio stay quiet for a few minutes. A countdown lets you keep recording.",
+                    isBeta: true,
+                    isOn: $viewModel.meetingAutoStopEnabled
                 )
             }
         }
     }
 
+    /// The switch reports intent rather than owning the value: turning it on
+    /// has to pass through consent, so the view model decides whether the
+    /// preference actually moves.
+    private var rememberSpeakersRow: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            Divider()
+
+            settingsToggleRow(
+                title: "Remember speakers",
+                detail: "Suggest a name in later meetings once you have named someone. Suggestions always need your confirmation, and voice samples never leave this Mac.",
+                isBeta: true,
+                isOn: Binding(
+                    get: { viewModel.rememberSpeakers },
+                    set: { viewModel.requestRememberSpeakers($0) }
+                )
+            )
+
+            if viewModel.rememberSpeakers, let acknowledgedAt = viewModel.voiceprintConsentAcknowledgedAt {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    Text("Permission confirmed \(acknowledgedAt.formatted(date: .abbreviated, time: .shortened)).")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Withdraw") { viewModel.withdrawVoiceprintConsent() }
+                        .parakeetAction(.secondary)
+                }
+            }
+
+        }
+        .sheet(isPresented: $viewModel.isRequestingVoiceprintConsent) {
+            VoiceProfileConsentSheet(viewModel: viewModel)
+        }
+    }
+
+    /// Outside every preference check. Voices stored before the user turned
+    /// anything off are still on disk, and this is the only screen that can
+    /// show or remove one of them.
+    private var voiceProfilesManagementRow: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            Divider()
+
+            HStack(spacing: DesignSystem.Spacing.sm) {
+                rowText(
+                    title: "Voice profiles",
+                    detail: "See and delete the voices saved on this Mac."
+                )
+                Spacer(minLength: DesignSystem.Spacing.md)
+                Button("Manage…") { showVoiceProfiles = true }
+                    .parakeetAction(.secondary)
+            }
+        }
+        // Cleared on dismissal: the view model is shared with the Reset &
+        // Cleanup card, so a rename failure raised inside the sheet would
+        // otherwise reappear under "Delete data", attributed to a destructive
+        // action the user never took.
+        .sheet(isPresented: $showVoiceProfiles, onDismiss: { voiceProfilesViewModel.clearError() }) {
+            VoiceProfilesSheet(viewModel: voiceProfilesViewModel)
+        }
+    }
+
+    private var meetingAutoSaveOptionsView: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            Text("Each complete meeting, including its transcript, notes, details, AI results, and any saved audio, stays in \(meetingArtifactsDisplayPath). After each meeting, a copy in the selected format is also saved to the folder below.")
+                .font(DesignSystem.Typography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            autoSaveOptions(
+                format: $viewModel.meetingAutoSaveFormat,
+                folderPath: viewModel.meetingAutoSaveFolderPath,
+                formatDetail: "File format also saved to the selected folder.",
+                panelMessage: "Select a folder for auto-saved meetings",
+                resetHelp: "Reset to the default folder (~/Documents/MacParakeet/Meetings)",
+                warning: viewModel.meetingAutoSaveFolderWarning,
+                onChooseFolder: { url in
+                    Task { await viewModel.chooseMeetingAutoSaveFolder(url: url) }
+                },
+                onResetFolder: {
+                    Task { await viewModel.resetMeetingAutoSaveFolder() }
+                }
+            )
+            // Auto-export is always raw transcript text — no content toggles
+            // here. Timestamps / speakers / metadata are chosen at manual-export
+            // time via the export sheet.
+        }
+        .task {
+            await viewModel.refreshMeetingAutoSaveFolderStatus()
+        }
+    }
+
+    private var meetingArtifactsDisplayPath: String {
+        (AppPaths.meetingRecordingsDir as NSString).abbreviatingWithTildeInPath
+    }
+
     private var transcriptionCard: some View {
         settingsCard(
             title: "Transcription",
-            subtitle: "Options for file and YouTube transcription.",
+            subtitle: "Options for file and video URL transcription.",
             icon: "doc.text"
         ) {
             VStack(spacing: DesignSystem.Spacing.md) {
                 transcriptionHotkeyRow(
                     title: "File transcription hotkey",
                     detail: "Opens the file picker from anywhere on macOS.",
-                    trigger: $viewModel.fileTranscriptionHotkeyTrigger,
-                    otherTranscriptionTrigger: viewModel.youtubeTranscriptionHotkeyTrigger,
-                    otherTranscriptionName: "YouTube transcription"
+                    surface: .fileTranscription,
+                    trigger: $viewModel.fileTranscriptionHotkeyTrigger
                 )
 
                 Divider()
 
                 transcriptionHotkeyRow(
-                    title: "YouTube transcription hotkey",
-                    detail: "Opens the YouTube URL panel from anywhere on macOS.",
-                    trigger: $viewModel.youtubeTranscriptionHotkeyTrigger,
-                    otherTranscriptionTrigger: viewModel.fileTranscriptionHotkeyTrigger,
-                    otherTranscriptionName: "file transcription"
+                    title: "Video URL transcription hotkey",
+                    detail: "Opens the video URL panel from anywhere on macOS.",
+                    surface: .youtubeTranscription,
+                    trigger: $viewModel.youtubeTranscriptionHotkeyTrigger
                 )
 
                 Divider()
 
                 HStack(alignment: .center) {
                     rowText(
-                        title: "YouTube audio quality",
+                        title: "Video download audio quality",
                         detail: viewModel.youtubeAudioQuality.detail
                     )
                     Spacer(minLength: DesignSystem.Spacing.md)
-                    Picker("YouTube audio quality", selection: $viewModel.youtubeAudioQuality) {
+                    Picker("Video download audio quality", selection: $viewModel.youtubeAudioQuality) {
                         ForEach(YouTubeAudioQuality.allCases, id: \.self) { quality in
                             Text(quality.displayTitle).tag(quality)
                         }
@@ -1001,8 +1691,18 @@ struct SettingsView: View {
 
                 settingsToggleRow(
                     title: "Speaker detection",
-                    detail: "Optional. Adds speaker labels when audio is clear; leave off if labels are unreliable.",
+                    detail: AppFeatures.isVoiceProfilesAvailable()
+                        ? "Add speaker labels to file and URL transcriptions when audio is clear."
+                        : "Automatically label up to eight speakers in file and URL transcriptions.",
                     isOn: $viewModel.speakerDiarization
+                )
+
+                Divider()
+
+                settingsToggleRow(
+                    title: "Notify when transcription finishes",
+                    detail: "Plays a sound when a file, URL, or batch transcription finishes, and shows a notification when MacParakeet is in the background.",
+                    isOn: $viewModel.notifyOnTranscriptionComplete
                 )
 
                 Divider()
@@ -1024,65 +1724,61 @@ struct SettingsView: View {
     /// warning when the trigger collides with dictation, meeting, or the
     /// other transcription hotkey. Default trigger is `.disabled` — users opt
     /// in by recording a key.
+    private var hotkeyConflictSnapshot: HotkeyConflictPolicy.SettingsSnapshot {
+        HotkeyConflictPolicy.SettingsSnapshot(
+            handsFree: viewModel.hotkeyTrigger,
+            pushToTalk: viewModel.pushToTalkHotkeyTrigger,
+            meeting: viewModel.meetingHotkeyTrigger,
+            fileTranscription: viewModel.fileTranscriptionHotkeyTrigger,
+            youtubeTranscription: viewModel.youtubeTranscriptionHotkeyTrigger,
+            dictationAIPolish: viewModel.dictationAIPolishHotkeyTrigger,
+            alternateHandsFree: viewModel.alternateHandsFreeHotkeyTrigger,
+            alternatePushToTalk: viewModel.alternatePushToTalkHotkeyTrigger,
+            transformHotkeys: transformHotkeys,
+            meetingRecordingEnabled: AppFeatures.meetingRecordingEnabled
+        )
+    }
+
+    /// The AI polish shortcut still dictates without a saved AI provider, but
+    /// formatting is skipped, so the row states which case applies.
+    private var aiPolishHotkeyDetail: String {
+        llmSettingsViewModel.isAIFormatterAvailable
+            ? "Tap to start and stop. Formats this dictation with AI before pasting, even when AI formatting for dictation is off."
+            : "Needs an AI provider to format your dictation. Until one is set up, this shortcut pastes plain, unformatted text."
+    }
+
     private func transcriptionHotkeyRow(
         title: String,
         detail: String,
+        surface: HotkeyConflictPolicy.Surface,
         trigger: Binding<HotkeyTrigger>,
-        otherTranscriptionTrigger: HotkeyTrigger,
-        otherTranscriptionName: String
+        setupAction: (title: String, action: () -> Void)? = nil
     ) -> some View {
         HStack(alignment: .center) {
-            rowText(title: title, detail: detail)
+            VStack(alignment: .leading, spacing: 2) {
+                rowText(title: title, detail: detail)
+                if let setupAction {
+                    Button(setupAction.title, action: setupAction.action)
+                        .parakeetAction(.subtle)
+                        .font(DesignSystem.Typography.caption)
+                }
+            }
             Spacer(minLength: DesignSystem.Spacing.md)
             VStack(alignment: .trailing, spacing: 4) {
                 HotkeyRecorderView(
                     trigger: trigger,
                     defaultTrigger: .disabled,
                     additionalValidation: { candidate in
-                        guard !candidate.isDisabled else { return .allowed }
-                        if candidate.conflicts(with: viewModel.hotkeyTrigger, otherMode: .bareModifierDictation) {
-                            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                                conflictingWith: "hands-free mode",
-                                trigger: viewModel.hotkeyTrigger
-                            ))
-                        }
-                        if candidate.conflicts(
-                            with: viewModel.pushToTalkHotkeyTrigger,
-                            otherMode: .bareModifierDictation
-                        ) {
-                            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                                conflictingWith: "push to talk",
-                                trigger: viewModel.pushToTalkHotkeyTrigger
-                            ))
-                        }
-                        if AppFeatures.meetingRecordingEnabled, candidate.overlaps(with: viewModel.meetingHotkeyTrigger) {
-                            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                                conflictingWith: "meeting recording",
-                                trigger: viewModel.meetingHotkeyTrigger
-                            ))
-                        }
-                        if candidate.overlaps(with: otherTranscriptionTrigger) {
-                            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                                conflictingWith: otherTranscriptionName,
-                                trigger: otherTranscriptionTrigger
-                            ))
-                        }
-                        if let conflict = transformHotkeyConflict(for: candidate) {
-                            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                                conflictingWith: conflict.name,
-                                trigger: conflict.trigger
-                            ))
-                        }
-                        return .allowed
+                        HotkeyConflictPolicy.settingsValidation(
+                            candidate: candidate,
+                            surface: surface,
+                            snapshot: hotkeyConflictSnapshot
+                        )
                     },
                     onRecordingStateChanged: onHotkeyRecordingStateChanged
                 )
 
-                if let conflict = conflictMessage(
-                    trigger: trigger.wrappedValue,
-                    otherTranscription: otherTranscriptionTrigger,
-                    otherTranscriptionName: otherTranscriptionName
-                ) {
+                if let conflict = conflictMessage(trigger: trigger.wrappedValue, surface: surface) {
                     transcriptionHotkeyConflictText(conflict)
                 }
             }
@@ -1091,280 +1787,61 @@ struct SettingsView: View {
 
     private func conflictMessage(
         trigger: HotkeyTrigger,
-        otherTranscription: HotkeyTrigger,
-        otherTranscriptionName: String
+        surface: HotkeyConflictPolicy.Surface
     ) -> String? {
-        guard !trigger.isDisabled else { return nil }
-        if trigger.conflicts(with: viewModel.hotkeyTrigger, otherMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "hands-free mode",
-                trigger: viewModel.hotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.pushToTalkHotkeyTrigger, otherMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "push to talk",
-                trigger: viewModel.pushToTalkHotkeyTrigger
-            )
-        }
-        if AppFeatures.meetingRecordingEnabled, trigger.overlaps(with: viewModel.meetingHotkeyTrigger) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "meeting recording",
-                trigger: viewModel.meetingHotkeyTrigger
-            )
-        }
-        if trigger.overlaps(with: otherTranscription) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: otherTranscriptionName,
-                trigger: otherTranscription
-            )
-        }
-        if let conflict = transformHotkeyConflict(for: trigger) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            )
-        }
-        return nil
+        HotkeyConflictPolicy.settingsConflictMessage(
+            for: trigger,
+            surface: surface,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func dictationHotkeyValidation(for candidate: HotkeyTrigger) -> HotkeyTrigger.ValidationResult {
-        guard !candidate.isDisabled else { return .allowed }
-        if let result = SettingsDictationHotkeyConflictPolicy.validation(
+        HotkeyConflictPolicy.settingsValidation(
             candidate: candidate,
-            peer: viewModel.pushToTalkHotkeyTrigger,
-            peerName: "push to talk"
-        ) {
-            return result
-        }
-        if AppFeatures.meetingRecordingEnabled,
-           candidate.conflicts(with: viewModel.meetingHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "meeting recording",
-                trigger: viewModel.meetingHotkeyTrigger
-            ))
-        }
-        if candidate.conflicts(with: viewModel.fileTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            ))
-        }
-        if candidate.conflicts(with: viewModel.youtubeTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            ))
-        }
-        if let conflict = transformHotkeyConflict(for: candidate, triggerMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            ))
-        }
-        return .allowed
+            surface: .handsFreeDictation,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func pushToTalkHotkeyValidation(for candidate: HotkeyTrigger) -> HotkeyTrigger.ValidationResult {
-        guard !candidate.isDisabled else { return .allowed }
-        if let result = SettingsDictationHotkeyConflictPolicy.validation(
+        HotkeyConflictPolicy.settingsValidation(
             candidate: candidate,
-            peer: viewModel.hotkeyTrigger,
-            peerName: "hands-free mode"
-        ) {
-            return result
-        }
-        if AppFeatures.meetingRecordingEnabled,
-           candidate.conflicts(with: viewModel.meetingHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "meeting recording",
-                trigger: viewModel.meetingHotkeyTrigger
-            ))
-        }
-        if candidate.conflicts(with: viewModel.fileTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            ))
-        }
-        if candidate.conflicts(with: viewModel.youtubeTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            ))
-        }
-        if let conflict = transformHotkeyConflict(for: candidate, triggerMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            ))
-        }
-        return .allowed
+            surface: .pushToTalk,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func meetingHotkeyValidation(for candidate: HotkeyTrigger) -> HotkeyTrigger.ValidationResult {
-        guard !candidate.isDisabled else { return .allowed }
-        if candidate.conflicts(with: viewModel.hotkeyTrigger, otherMode: .bareModifierDictation) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "hands-free mode",
-                trigger: viewModel.hotkeyTrigger
-            ))
-        }
-        if candidate.conflicts(
-            with: viewModel.pushToTalkHotkeyTrigger,
-            otherMode: .bareModifierDictation
-        ) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "push to talk",
-                trigger: viewModel.pushToTalkHotkeyTrigger
-            ))
-        }
-        if candidate.overlaps(with: viewModel.fileTranscriptionHotkeyTrigger) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            ))
-        }
-        if candidate.overlaps(with: viewModel.youtubeTranscriptionHotkeyTrigger) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            ))
-        }
-        if let conflict = transformHotkeyConflict(for: candidate) {
-            return .blocked(SettingsHotkeyConflictMessage.blocked(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            ))
-        }
-        return .allowed
+        HotkeyConflictPolicy.settingsValidation(
+            candidate: candidate,
+            surface: .meetingRecording,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func dictationHotkeyConflictMessage(for trigger: HotkeyTrigger) -> String? {
-        guard !trigger.isDisabled else { return nil }
-        if let conflict = SettingsDictationHotkeyConflictPolicy.existingConflictMessage(
-            trigger: trigger,
-            peer: viewModel.pushToTalkHotkeyTrigger,
-            peerName: "push to talk",
-            disablesTrigger: false
-        ) {
-            return conflict
-        }
-        if AppFeatures.meetingRecordingEnabled,
-           trigger.conflicts(with: viewModel.meetingHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "meeting recording",
-                trigger: viewModel.meetingHotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.fileTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.youtubeTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            )
-        }
-        if let conflict = transformHotkeyConflict(for: trigger, triggerMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            )
-        }
-        return nil
+        HotkeyConflictPolicy.settingsConflictMessage(
+            for: trigger,
+            surface: .handsFreeDictation,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func pushToTalkHotkeyConflictMessage(for trigger: HotkeyTrigger) -> String? {
-        guard !trigger.isDisabled else { return nil }
-        if let conflict = SettingsDictationHotkeyConflictPolicy.existingConflictMessage(
-            trigger: trigger,
-            peer: viewModel.hotkeyTrigger,
-            peerName: "hands-free mode",
-            disablesTrigger: true
-        ) {
-            return conflict
-        }
-        if AppFeatures.meetingRecordingEnabled,
-           trigger.conflicts(with: viewModel.meetingHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "meeting recording",
-                trigger: viewModel.meetingHotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.fileTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.youtubeTranscriptionHotkeyTrigger, selfMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            )
-        }
-        if let conflict = transformHotkeyConflict(for: trigger, triggerMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            )
-        }
-        return nil
+        HotkeyConflictPolicy.settingsConflictMessage(
+            for: trigger,
+            surface: .pushToTalk,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func meetingHotkeyConflictMessage(for trigger: HotkeyTrigger) -> String? {
-        guard !trigger.isDisabled else { return nil }
-        if trigger.conflicts(with: viewModel.hotkeyTrigger, otherMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "hands-free mode",
-                trigger: viewModel.hotkeyTrigger
-            )
-        }
-        if trigger.conflicts(with: viewModel.pushToTalkHotkeyTrigger, otherMode: .bareModifierDictation) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "push to talk",
-                trigger: viewModel.pushToTalkHotkeyTrigger
-            )
-        }
-        if trigger.overlaps(with: viewModel.fileTranscriptionHotkeyTrigger) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "file transcription",
-                trigger: viewModel.fileTranscriptionHotkeyTrigger
-            )
-        }
-        if trigger.overlaps(with: viewModel.youtubeTranscriptionHotkeyTrigger) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: "YouTube transcription",
-                trigger: viewModel.youtubeTranscriptionHotkeyTrigger
-            )
-        }
-        if let conflict = transformHotkeyConflict(for: trigger) {
-            return SettingsHotkeyConflictMessage.disabled(
-                conflictingWith: conflict.name,
-                trigger: conflict.trigger
-            )
-        }
-        return nil
-    }
-
-    private func transformHotkeyConflict(
-        for trigger: HotkeyTrigger,
-        triggerMode: HotkeyTrigger.ConflictMode = .exclusive
-    ) -> (name: String, trigger: HotkeyTrigger)? {
-        guard !trigger.isDisabled else { return nil }
-        for transform in transformHotkeys {
-            guard let shortcut = transform.shortcut else { continue }
-            let transformTrigger = shortcut.hotkeyTrigger
-            guard !transformTrigger.isDisabled else { continue }
-            if trigger.conflicts(with: transformTrigger, selfMode: triggerMode) {
-                return ("Transform \(transform.name)", transformTrigger)
-            }
-        }
-        return nil
+        HotkeyConflictPolicy.settingsConflictMessage(
+            for: trigger,
+            surface: .meetingRecording,
+            snapshot: hotkeyConflictSnapshot
+        )
     }
 
     private func transcriptionHotkeyConflictText(_ message: String) -> some View {
@@ -1405,6 +1882,7 @@ struct SettingsView: View {
         formatDetail: String,
         panelMessage: String,
         resetHelp: String,
+        warning: String? = nil,
         onChooseFolder: @escaping (URL) -> Void,
         onResetFolder: @escaping () -> Void
     ) -> some View {
@@ -1448,6 +1926,20 @@ struct SettingsView: View {
                 }
                 .parakeetAction(.secondary)
             }
+
+            if let warning {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DesignSystem.Colors.warningAmber)
+                        .padding(.top, 1)
+                    Text(warning)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+            }
         }
         .padding(DesignSystem.Spacing.sm)
         .background(
@@ -1482,19 +1974,17 @@ struct SettingsView: View {
         }
     }
 
-    /// AI tab is opt-in, so this never returns `.required`. We only show
-    /// signal when there is something actionable: yellow when the last
-    /// connection test failed, green when a saved setup exists and nothing is
-    /// currently broken. Silent in the not-yet-configured state because the
-    /// card body already explains the empty case.
+    /// Reflect the same saved-versus-draft status as the AI settings body.
+    /// AI remains opt-in, so a missing configuration is never required.
     private var aiProviderCardStatus: SettingsCardStatus? {
-        if case .error = llmSettingsViewModel.connectionTestState {
+        switch llmSettingsViewModel.setupStatus {
+        case .cannotConnect:
             return SettingsCardStatus(.recommended, label: "Last test failed")
-        }
-        if llmSettingsViewModel.isConfigured {
+        case .ready:
             return SettingsCardStatus(.ok, label: "Ready")
+        case .setUpNeeded:
+            return nil
         }
-        return nil
     }
 
     // MARK: - Storage
@@ -1511,7 +2001,7 @@ struct SettingsView: View {
             VStack(spacing: DesignSystem.Spacing.md) {
                 settingsToggleRow(
                     title: "Save dictation history",
-                    detail: "When off, dictations are transcribed and pasted but not saved. Voice stats still tracked.",
+                    detail: "When off, dictations are still pasted but not saved to History. Voice stats are still counted.",
                     isOn: $viewModel.saveDictationHistory
                 )
 
@@ -1519,17 +2009,23 @@ struct SettingsView: View {
 
                 settingsToggleRow(
                     title: "Save audio recordings",
-                    detail: "Keep audio alongside your dictation history.",
+                    detail:
+                        "Keeps each dictation's audio in History. A dictation that fails to transcribe "
+                        + "always keeps its recording so you can retry.",
                     isOn: $viewModel.saveAudioRecordings
                 )
 
                 Divider()
 
                 settingsToggleRow(
-                    title: "Keep downloaded YouTube audio",
+                    title: "Keep downloaded video audio",
                     detail: "Turn off to auto-delete downloaded audio after transcription.",
                     isOn: $viewModel.saveTranscriptionAudio
                 )
+
+                Divider()
+
+                meetingAudioRetentionRow
 
                 Divider()
 
@@ -1544,12 +2040,115 @@ struct SettingsView: View {
                     )
 
                     metricTile(
-                        title: "YouTube Downloads",
+                        title: "Video Downloads",
                         value: "\(viewModel.youtubeDownloadCount)",
                         detail: viewModel.formattedYouTubeStorage
                     )
+
+                    metricTile(
+                        title: "Meeting Audio",
+                        value: "\(viewModel.meetingAudioRecordingCount)",
+                        detail: viewModel.formattedMeetingAudioStorage
+                    )
                 }
             }
+        }
+    }
+
+    private var meetingAudioRetentionRow: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+                rowText(
+                    title: "Meeting audio retention",
+                    detail: "Choose how long MacParakeet keeps meeting audio after the transcript is saved."
+                )
+                Spacer(minLength: DesignSystem.Spacing.md)
+                Picker("Meeting audio retention", selection: meetingAudioRetentionModeBinding) {
+                    ForEach(MeetingAudioRetentionMode.allCases) { mode in
+                        Text(mode.displayTitle).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 250)
+            }
+
+            if viewModel.meetingAudioRetention.mode == .deleteAfterDays {
+                HStack(spacing: DesignSystem.Spacing.sm) {
+                    Text("Delete after")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("30", value: meetingAudioRetentionDaysBinding, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                    Stepper(
+                        "Meeting audio retention days",
+                        value: meetingAudioRetentionDaysBinding,
+                        in: MeetingAudioRetention.deleteAfterDaysRange
+                    )
+                    .labelsHidden()
+                    Text(viewModel.meetingAudioRetention.deleteAfterDays == 1 ? "day" : "days")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    Text("1-365")
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Text("Transcripts stay. Removed audio is deleted permanently, so those meetings can no longer be played back, retranscribed, or analyzed for speakers.")
+                .font(DesignSystem.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var meetingAudioRetentionModeBinding: Binding<MeetingAudioRetentionMode> {
+        Binding(
+            get: { viewModel.meetingAudioRetention.mode },
+            set: { mode in
+                requestMeetingAudioRetentionChange(
+                    MeetingAudioRetention.make(
+                        mode: mode,
+                        days: viewModel.savedMeetingAudioRetentionDays
+                    )
+                )
+            }
+        )
+    }
+
+    private var meetingAudioRetentionDaysBinding: Binding<Int> {
+        Binding(
+            get: { viewModel.meetingAudioRetention.deleteAfterDays },
+            set: { days in
+                requestMeetingAudioRetentionChange(.deleteAfterDays(clampedMeetingAudioRetentionDays(days)))
+            }
+        )
+    }
+
+    private func clampedMeetingAudioRetentionDays(_ days: Int) -> Int {
+        min(
+            max(days, MeetingAudioRetention.minDeleteAfterDays),
+            MeetingAudioRetention.maxDeleteAfterDays
+        )
+    }
+
+    private func requestMeetingAudioRetentionChange(_ retention: MeetingAudioRetention) {
+        guard viewModel.requiresMeetingAudioRetentionConfirmation(for: retention) else {
+            viewModel.setMeetingAudioRetention(retention)
+            return
+        }
+        pendingMeetingAudioRetention = PendingMeetingAudioRetention(retention: retention)
+    }
+
+    private func meetingAudioRetentionConfirmationMessage(for retention: MeetingAudioRetention) -> String {
+        switch retention {
+        case .keepForever:
+            return ""
+        case .deleteAfterDays(let days):
+            return "MacParakeet will remove saved meeting audio older than \(MeetingAudioRetention.normalizedDeleteAfterDays(days)) days. Transcripts, notes, AI results, and chats stay, but those meetings can no longer be played back, retranscribed, or analyzed for speakers."
+        case .deleteImmediately:
+            return "New meetings will not keep audio once their transcript is saved. Audio from past meetings is kept. Transcripts, notes, AI results, and chats stay, but new meetings can no longer be played back, retranscribed, or analyzed for speakers."
         }
     }
 
@@ -1576,8 +2175,23 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: DesignSystem.Spacing.lg) {
                 resetSection(
                     label: "Delete data",
-                    caption: "Removes saved rows. Your lifetime stats stay."
+                    caption: "Deletes saved items. Your lifetime stats stay."
                 ) {
+                    if let error = viewModel.storageCleanupError {
+                        Text(error)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.errorRed)
+                    }
+
+                    // The voice-profile row below deletes through its own view
+                    // model, so its failures land in a different property and
+                    // would otherwise be invisible on this card.
+                    if let error = voiceProfilesViewModel.errorMessage {
+                        Text(error)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.errorRed)
+                    }
+
                     resetActionRow(
                         title: "Dictation history",
                         detail: "All dictations and their audio files.",
@@ -1585,7 +2199,7 @@ struct SettingsView: View {
                             buttonTitle: "Clear…",
                             accessibilityLabel: "Clear all dictations",
                             confirmationTitle: "Clear All Dictations?",
-                            confirmationMessage: "This will delete all \(viewModel.dictationCount) dictation\(viewModel.dictationCount == 1 ? "" : "s"), their audio files, and any private metric-only entries. Your lifetime stats are not affected. This cannot be undone.",
+                            confirmationMessage: "This will delete all \(viewModel.dictationCount) dictation\(viewModel.dictationCount == 1 ? "" : "s"), their audio files, and any hidden entries kept only for stats. Your lifetime stats are not affected. This cannot be undone.",
                             confirmButtonLabel: "Clear All",
                             perform: viewModel.clearAllDictations
                         )
@@ -1609,17 +2223,55 @@ struct SettingsView: View {
                     Divider()
 
                     resetActionRow(
-                        title: "Downloaded YouTube audio",
+                        title: "Downloaded video audio",
                         detail: "Saved audio files only. Transcriptions stay; audio detaches.",
                         action: ResetDestructiveAction(
                             buttonTitle: "Clear…",
-                            accessibilityLabel: "Clear downloaded YouTube audio",
-                            confirmationTitle: "Clear Downloaded YouTube Audio?",
-                            confirmationMessage: "This will delete all downloaded YouTube audio files and detach them from existing transcriptions. This cannot be undone.",
+                            accessibilityLabel: "Clear downloaded video audio",
+                            confirmationTitle: "Clear Downloaded Video Audio?",
+                            confirmationMessage: "This will delete all downloaded video audio files and detach them from existing transcriptions. This cannot be undone.",
                             confirmButtonLabel: "Clear Audio",
                             perform: viewModel.clearDownloadedYouTubeAudio
                         )
                     )
+
+                    // In Reset & Cleanup as well as inside the feature block:
+                    // this is where people look for "delete my data", and it
+                    // has to be findable without knowing where voices come
+                    // from. Not gated on the feature flag either: a build with
+                    // it off can still hold voices enrolled while it was on.
+                    Divider()
+
+                    resetActionRow(
+                        title: "Voice profiles",
+                        detail: "Saved voices and any still waiting to be named. Names already applied to transcripts stay.",
+                        action: ResetDestructiveAction(
+                            buttonTitle: "Forget…",
+                            accessibilityLabel: "Forget all voice profiles",
+                            confirmationTitle: "Forget All Voices?",
+                            confirmationMessage: "This deletes every saved voice, its samples, and any voices still waiting to be named. Names already applied to your transcripts stay as they are. This cannot be undone.",
+                            confirmButtonLabel: "Forget All",
+                            perform: { Task { await voiceProfilesViewModel.forgetAll() } }
+                        )
+                    )
+
+                    Divider()
+
+                    resetActionRow(
+                        title: "Meeting audio",
+                        detail: viewModel.isMeetingRecordingActive
+                            ? "Stop the active meeting recording before clearing audio."
+                            : "Saved meeting audio only. Transcripts stay; audio detaches.",
+                        action: ResetDestructiveAction(
+                            buttonTitle: "Clear…",
+                            accessibilityLabel: "Clear meeting audio",
+                            confirmationTitle: "Clear Meeting Audio?",
+                            confirmationMessage: "This will delete all saved meeting audio, including interrupted recovery recordings, and detach audio from existing meeting transcripts. Meeting transcripts stay. Any meeting that hasn't been transcribed yet will lose its retry source permanently. This cannot be undone.",
+                            confirmButtonLabel: "Clear Audio",
+                            perform: viewModel.clearMeetingAudio
+                        )
+                    )
+                    .disabled(viewModel.isMeetingRecordingActive)
                 }
 
                 resetSection(
@@ -1706,8 +2358,8 @@ struct SettingsView: View {
 
     private var engineSelectorCard: some View {
         SettingsCard(
-            title: "Speech Recognition",
-            subtitle: "Choose the engine that powers dictation, file transcription, and meetings.",
+            title: "Speech Engine",
+            subtitle: speechEngineCardSubtitle,
             icon: "cpu",
             status: engineSelectorCardStatus
         ) {
@@ -1716,41 +2368,16 @@ struct SettingsView: View {
                     speechEngineSwitchBanner(title: banner.title, detail: banner.detail)
                 }
 
-                HStack(alignment: .top, spacing: DesignSystem.Spacing.md) {
-                    EngineOptionTile(
-                        icon: "bolt.fill",
-                        name: "Parakeet",
-                        tagline: "Fastest local engine",
-                        strengths: [
-                            "English + 24 European languages",
-                            "155× realtime on Apple Silicon",
-                            "Runs on the Neural Engine"
-                        ],
-                        helpText: "Best for English and other European languages including Spanish, French, German, and Italian. Runs on the Neural Engine for the lowest latency on Apple Silicon.",
-                        modelStatus: displayedParakeetModelStatus,
-                        isSelected: viewModel.speechEnginePreference == .parakeet,
-                        isBusy: viewModel.speechEngineSwitching,
-                        unavailableReason: engineSwitchUnavailableReason(for: .parakeet),
-                        onSelect: { selectEngine(.parakeet) }
-                    )
+                engineOptionGrid
 
-                    EngineOptionTile(
-                        icon: "globe",
-                        name: "Whisper",
-                        tagline: "Multilingual coverage",
-                        strengths: [
-                            "Korean, Japanese, Chinese, Thai +95 more",
-                            "Auto language detection",
-                            "Whisper Large v3 Turbo (632 MB)"
-                        ],
-                        helpText: "Best for languages outside Parakeet's coverage. Adds Korean, Japanese, Chinese, Thai, Hindi, Arabic, Vietnamese, and 80+ more — any language Whisper supports.",
-                        modelStatus: displayedWhisperModelStatus,
-                        isSelected: viewModel.speechEnginePreference == .whisper,
-                        isBusy: viewModel.speechEngineSwitching,
-                        unavailableReason: engineSwitchUnavailableReason(for: .whisper),
-                        needsFirstOptimize: displayedWhisperModelStatus == .notLoaded
-                            && !viewModel.whisperHasBeenOptimized,
-                        onSelect: { handleWhisperTileTap() }
+                if let banner = nemotronDownloadBannerState {
+                    EngineDownloadBanner(
+                        title: nemotronUsesFixedLanguage(viewModel.engine.nemotronModelVariant)
+                            ? "Nemotron Speech EN Beta"
+                            : "Nemotron 3.5 Beta",
+                        subtitle: banner.subtitle,
+                        mode: banner.mode,
+                        action: { viewModel.engine.downloadNemotronModel() }
                     )
                 }
 
@@ -1759,22 +2386,592 @@ struct SettingsView: View {
                         title: "Whisper Large v3 Turbo",
                         subtitle: banner.subtitle,
                         mode: banner.mode,
-                        action: { viewModel.downloadWhisperModel() }
+                        action: { viewModel.engine.downloadWhisperModel() }
                     )
                 }
 
-                if let error = viewModel.speechEngineError {
+                if let banner = cohereDownloadBannerState {
+                    EngineDownloadBanner(
+                        title: cohereModelLifecycle.modelName,
+                        subtitle: banner.subtitle,
+                        mode: banner.mode,
+                        action: { viewModel.engine.downloadCohereModel() }
+                    )
+                }
+
+                if let error = viewModel.engine.speechEngineError {
                     Text(error)
                         .font(DesignSystem.Typography.caption)
                         .foregroundStyle(DesignSystem.Colors.errorRed)
                 }
+
+                Divider()
+
+                advancedTranscriptionDisclosure
+                    .id(SettingsSearchIndex.advancedTranscriptionAnchor)
+            }
+        }
+    }
+
+    private var speechEngineCardSubtitle: String {
+        if viewModel.engine.usesDifferentFinalTranscriptionEngine {
+            return "\(viewModel.engine.speechEnginePreference.displayName) handles dictation and live preview · \(viewModel.engine.transcriptionSpeechEnginePreference.displayName) handles recordings and files."
+        }
+        return "Your selected engine handles dictation, meetings, recordings, and files."
+    }
+
+    private var engineOptionGrid: some View {
+        LazyVGrid(columns: engineOptionColumns, alignment: .leading, spacing: DesignSystem.Spacing.md) {
+            parakeetEngineTile
+            nemotronEngineTile
+            whisperEngineTile
+            if AppFeatures.cohereEngineEnabled {
+                cohereEngineTile
+            }
+        }
+    }
+
+    private var parakeetEngineTile: some View {
+        EngineOptionTile(
+            icon: "bolt.fill",
+            name: "Parakeet",
+            tagline: "Everyday local default",
+            strengths: [
+                "Fast everyday dictation",
+                "Timestamps for saved dictations",
+                "English + supported European languages",
+            ],
+            helpText: "Choose Parakeet for fast everyday dictation in supported languages. Use Whisper when your dictation language is outside Parakeet's coverage.",
+            modelStatus: displayedParakeetModelStatus,
+            isSelected: viewModel.engine.speechEnginePreference == .parakeet,
+            isBusy: viewModel.engine.speechEngineSwitching,
+            unavailableReason: engineSwitchUnavailableReason(for: .parakeet),
+            selectionRole: engineSelectionRole(for: .parakeet),
+            onSelect: { selectEngine(.parakeet) }
+        )
+    }
+
+    private var nemotronEngineTile: some View {
+        EngineOptionTile(
+            icon: "sparkles",
+            name: "Nemotron",
+            tagline: "Beta live preview",
+            strengths: [
+                "Live preview while you speak",
+                "English or multilingual builds",
+                "Quality varies by language and audio",
+            ],
+            helpText: "Choose Nemotron when responsive live preview matters more than proven final quality. It is Beta, so validate it on your language, device, and audio.",
+            modelStatus: displayedNemotronModelStatus,
+            isSelected: viewModel.engine.speechEnginePreference == .nemotron,
+            isBusy: viewModel.engine.speechEngineSwitching,
+            unavailableReason: engineSwitchUnavailableReason(for: .nemotron),
+            selectionRole: engineSelectionRole(for: .nemotron),
+            onSelect: { handleNemotronTileTap() }
+        )
+    }
+
+    private var whisperEngineTile: some View {
+        EngineOptionTile(
+            icon: "globe",
+            name: "Whisper",
+            tagline: "Broad-language dictation",
+            strengths: [
+                "Recorded dictation in many languages",
+                "Meeting preview with word timestamps",
+                "Slower cold starts; no dictation preview",
+            ],
+            helpText: "Choose Whisper for recorded dictation outside Parakeet or Nemotron language coverage. It runs locally with word timestamps and can preview meetings, but first use can be slow and live dictation preview stays off.",
+            modelStatus: displayedWhisperModelStatus,
+            isSelected: viewModel.engine.speechEnginePreference == .whisper,
+            isBusy: viewModel.engine.speechEngineSwitching,
+            unavailableReason: engineSwitchUnavailableReason(for: .whisper),
+            needsFirstOptimize: displayedWhisperModelStatus == .notLoaded
+                && !viewModel.engine.whisperHasBeenOptimized,
+            selectionRole: engineSelectionRole(for: .whisper),
+            onSelect: { handleWhisperTileTap() }
+        )
+    }
+
+    private var cohereEngineTile: some View {
+        EngineOptionTile(
+            icon: "waveform",
+            name: "Cohere",
+            tagline: "Local batch plain text",
+            strengths: [
+                "Local record-then-transcribe",
+                "Plain text with set language",
+                "No dictation or meeting preview",
+            ],
+            helpText: "Choose Cohere when a local batch plain-text transcript is enough and you can set the language. It has no live preview, word timestamps, speaker labels, or auto language detection.",
+            modelStatus: displayedCohereModelStatus,
+            isSelected: viewModel.engine.speechEnginePreference == .cohere,
+            isBusy: viewModel.engine.speechEngineSwitching,
+            unavailableReason: engineSwitchUnavailableReason(for: .cohere),
+            selectionRole: engineSelectionRole(for: .cohere),
+            onSelect: { handleCohereTileTap() }
+        )
+    }
+
+    private var advancedTranscriptionDisclosure: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            DisclosureGroup(isExpanded: $advancedTranscriptionExpanded) {
+                VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+                    Text(
+                        "MacParakeet uses your selected speech engine for everything by default. "
+                            + "You can choose another engine for completed meeting recordings, files, media, and URLs—for example, for higher accuracy or broader language support when a longer wait is okay."
+                    )
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .frame(maxWidth: 900, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+                        Text("Recordings & files")
+                            .font(DesignSystem.Typography.body.weight(.medium))
+                            .foregroundStyle(DesignSystem.Colors.textPrimary)
+
+                        Spacer(minLength: DesignSystem.Spacing.md)
+
+                        Picker(
+                            "Recordings & files engine",
+                            selection: Binding(
+                                get: { viewModel.engine.recordingsSpeechEngineSelection },
+                                set: { viewModel.engine.recordingsSpeechEngineSelection = $0 }
+                            )
+                        ) {
+                            Text("Same as \(viewModel.engine.speechEnginePreference.displayName)")
+                                .tag(SpeechEnginePreference?.none)
+                            ForEach(transcriptionEngineOptions, id: \.self) { engine in
+                                Text(engine.displayName).tag(Optional(engine))
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .tint(DesignSystem.Colors.accent)
+                        .frame(minWidth: 190, idealWidth: 210, maxWidth: 240)
+                        .disabled(viewModel.engine.speechEngineSwitching)
+                        .accessibilityLabel("Engine for recordings and files")
+                        .accessibilityHint(
+                            "Use the selected speech engine or choose a separate engine for completed meeting recordings, files, media, and URLs."
+                        )
+                    }
+
+                    Text(recordingsEngineHint)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, DesignSystem.Spacing.sm)
+            } label: {
+                VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                    Text("Advanced transcription")
+                        .font(DesignSystem.Typography.body.weight(.medium))
+                        .foregroundStyle(DesignSystem.Colors.textPrimary)
+                    Text(advancedTranscriptionSummary)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                }
+            }
+            .tint(DesignSystem.Colors.accent)
+
+            if let error = viewModel.engine.transcriptionSpeechEngineError {
+                Text(error)
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(DesignSystem.Colors.errorRed)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var advancedTranscriptionSummary: String {
+        if viewModel.engine.usesDifferentFinalTranscriptionEngine {
+            return "Recordings & files use \(viewModel.engine.transcriptionSpeechEnginePreference.displayName)."
+        }
+        return "Optionally use a different engine for recordings & files."
+    }
+
+    private var recordingsEngineHint: String {
+        if viewModel.engine.usesDifferentFinalTranscriptionEngine {
+            return "Dictation and live preview stay on \(viewModel.engine.speechEnginePreference.displayName)."
+        }
+        return "Using \(viewModel.engine.speechEnginePreference.displayName) for all speech recognition."
+    }
+
+    private func engineSelectionRole(
+        for engine: SpeechEnginePreference
+    ) -> EngineOptionTile.SelectionRole? {
+        guard viewModel.engine.usesDifferentFinalTranscriptionEngine,
+              viewModel.engine.speechEnginePreference != viewModel.engine.transcriptionSpeechEnginePreference
+        else { return nil }
+        if viewModel.engine.speechEnginePreference == engine { return .live }
+        if viewModel.engine.transcriptionSpeechEnginePreference == engine { return .recordings }
+        return nil
+    }
+
+    private func engineModelSubtitle(
+        _ base: String,
+        for engine: SpeechEnginePreference
+    ) -> String {
+        guard viewModel.engine.usesDifferentFinalTranscriptionEngine,
+              viewModel.engine.speechEnginePreference != viewModel.engine.transcriptionSpeechEnginePreference
+        else { return base }
+        if viewModel.engine.speechEnginePreference == engine {
+            return "\(base)\nUsed for live speech."
+        }
+        if viewModel.engine.transcriptionSpeechEnginePreference == engine {
+            return "\(base)\nUsed for recordings & files."
+        }
+        return base
+    }
+
+    private var transcriptionEngineOptions: [SpeechEnginePreference] {
+        SpeechEnginePreference.allCases.filter { engine in
+            engine != .cohere
+                || AppFeatures.cohereEngineEnabled
+                || viewModel.engine.transcriptionSpeechEnginePreference == .cohere
+        }
+    }
+
+    private var engineOptionColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: 260), spacing: DesignSystem.Spacing.md, alignment: .top)]
+    }
+
+    /// Parakeet build picker (multilingual `v3`, English-only `v2`, and the
+    /// English-only Unified build, plus the optional Orukeet preview). Only shown when Parakeet is the active
+    /// engine — symmetric to the Whisper Language card. English-only builds fix
+    /// the v3 auto-detect mis-firing English as another language (issues #311,
+    /// #398); Unified is the punctuated English streaming build (issue #520).
+    @ViewBuilder
+    private var engineParakeetModelCard: some View {
+        if viewModel.engine.usesSpeechEngine(.parakeet) {
+            SettingsCard(
+                title: "Parakeet Model",
+                subtitle: engineModelSubtitle(
+                    "Pick what Parakeet optimizes for: supported-language coverage, English timestamps, or readable English live preview.",
+                    for: .parakeet
+                ),
+                icon: "character.book.closed"
+            ) {
+                VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                    parakeetModelOptionRow(.v3)
+                    Divider()
+                    parakeetModelOptionRow(.v2)
+                    Divider()
+                    parakeetModelOptionRow(.unified)
+                    Divider()
+                    parakeetModelOptionRow(.orukeet)
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private func parakeetModelOptionRow(_ variant: ParakeetModelVariant) -> some View {
+        let isSelected = viewModel.engine.parakeetModelVariant == variant
+        let isDownloaded = viewModel.engine.downloadedParakeetVariants.contains(variant)
+        let lifecycle = parakeetModelLifecycle(for: variant)
+        let modelName = lifecycle.modelName
+        let downloadSize = approximateDownloadSize(for: lifecycle, fallback: variant.approximateDownloadSize)
+        let downloadStatusLabel = isDownloaded
+            ? "Downloaded."
+            : "\(downloadSize), downloads on first use."
+        // The selected build is the one Parakeet loads, so it's protected; only
+        // the other, already-downloaded build can be removed from here.
+        let canDelete = isDownloaded && !isSelected
+
+        return HStack(alignment: .top, spacing: DesignSystem.Spacing.sm) {
+            Button {
+                selectParakeetModelVariant(variant)
+            } label: {
+                HStack(alignment: .top, spacing: DesignSystem.Spacing.md) {
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(isSelected ? DesignSystem.Colors.accent : DesignSystem.Colors.textSecondary)
+                        .accessibilityHidden(true)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: DesignSystem.Spacing.sm) {
+                            Text(modelName)
+                                .font(DesignSystem.Typography.body.weight(.medium))
+                                .foregroundStyle(DesignSystem.Colors.textPrimary)
+                            modelVariantStatusBadge(isDownloaded: isDownloaded, size: downloadSize)
+                        }
+                        Text(variant.coverageSummary)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, DesignSystem.Spacing.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.engine.speechEngineSwitching)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(modelName). \(variant.displayName). \(variant.coverageSummary) \(downloadStatusLabel)")
+            // `.combine` can drop the wrapping Button's role, so assert it explicitly
+            // alongside the selected state for VoiceOver.
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+
+            if canDelete {
+                ModelDeleteIconButton(
+                    helpText: "Remove this Parakeet build to free \(downloadSize).",
+                    accessibilityLabel: "Delete \(modelName) download"
+                ) {
+                    pendingModelDeletion = .parakeet(variant)
+                }
+                .padding(.top, 1)
+                .disabled(viewModel.engine.speechEngineSwitching)
+            }
+        }
+    }
+
+    /// Compact trailing badge: green "Downloaded" when present, amber size hint
+    /// with a download glyph when the build hasn't been fetched yet. Shared by
+    /// the Parakeet and Nemotron build pickers.
+    @ViewBuilder
+    private func modelVariantStatusBadge(isDownloaded: Bool, size: String) -> some View {
+        if isDownloaded {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(DesignSystem.Colors.successGreen)
+                    .frame(width: 6, height: 6)
+                Text("Downloaded")
+                    .font(DesignSystem.Typography.micro.weight(.medium))
+                    .foregroundStyle(DesignSystem.Colors.successGreen)
+            }
+        } else {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("\(size) · downloads on first use")
+                    .font(DesignSystem.Typography.micro.weight(.medium))
+            }
+            .foregroundStyle(DesignSystem.Colors.warningAmber)
+        }
+    }
+
+    /// Mirrors `selectEngine`: pre-checks switch availability so the radio never
+    /// flips then reverts. The VM setter (`applyParakeetModelVariantChange`)
+    /// drives the actual reload + persistence.
+    private func selectParakeetModelVariant(_ variant: ParakeetModelVariant) {
+        guard viewModel.engine.parakeetModelVariant != variant,
+              !viewModel.engine.speechEngineSwitching else { return }
+        Task { @MainActor in
+            let availability = await viewModel.engine.refreshSpeechEngineSwitchAvailabilityNow()
+            guard availability == .available else {
+                viewModel.engine.speechEngineError = EngineSettingsViewModel.speechEngineSwitchUnavailableMessage(for: availability)
+                return
+            }
+            withAnimation(DesignSystem.Animation.contentSwap) {
+                viewModel.engine.parakeetModelVariant = variant
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var engineNemotronModelCard: some View {
+        if viewModel.engine.usesSpeechEngine(.nemotron) {
+            SettingsCard(
+                title: "Nemotron Model",
+                subtitle: engineModelSubtitle(
+                    "Pick the Beta streaming build: multilingual for broader live preview, English for a smaller English-only path.",
+                    for: .nemotron
+                ),
+                icon: "character.book.closed"
+            ) {
+                VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                    nemotronModelOptionRow(.multilingual1120)
+                    Divider()
+                    nemotronModelOptionRow(.english1120)
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private func nemotronModelOptionRow(_ variant: NemotronModelVariant) -> some View {
+        let isSelected = viewModel.engine.nemotronModelVariant == variant
+        let isDownloaded = viewModel.engine.downloadedNemotronVariants.contains(variant)
+        let lifecycle = nemotronModelLifecycle(for: variant)
+        let modelName = lifecycle.modelName
+        let downloadSize = approximateDownloadSize(for: lifecycle, fallback: variant.approximateDownloadSize)
+        let downloadStatusLabel = isDownloaded
+            ? "Downloaded."
+            : "\(downloadSize), downloads on first use."
+        // The selected build is the one Nemotron loads, so it's protected; only
+        // the other, already-downloaded build can be removed from here.
+        let canDelete = isDownloaded && !isSelected
+
+        return HStack(alignment: .top, spacing: DesignSystem.Spacing.sm) {
+            Button {
+                selectNemotronModelVariant(variant)
+            } label: {
+                HStack(alignment: .top, spacing: DesignSystem.Spacing.md) {
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(isSelected ? DesignSystem.Colors.accent : DesignSystem.Colors.textSecondary)
+                        .accessibilityHidden(true)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: DesignSystem.Spacing.sm) {
+                            Text(modelName)
+                                .font(DesignSystem.Typography.body.weight(.medium))
+                                .foregroundStyle(DesignSystem.Colors.textPrimary)
+                            modelVariantStatusBadge(isDownloaded: isDownloaded, size: downloadSize)
+                        }
+                        Text(variant.coverageSummary)
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(DesignSystem.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, DesignSystem.Spacing.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.engine.speechEngineSwitching)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(modelName). \(variant.displayName). \(variant.coverageSummary) \(downloadStatusLabel)")
+            // `.combine` can drop the wrapping Button's role, so assert it explicitly
+            // alongside the selected state for VoiceOver.
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+
+            if canDelete {
+                ModelDeleteIconButton(
+                    helpText: "Remove this Nemotron build to free \(downloadSize).",
+                    accessibilityLabel: "Delete \(modelName) download"
+                ) {
+                    pendingModelDeletion = .nemotron(variant)
+                }
+                .padding(.top, 1)
+                .disabled(viewModel.engine.speechEngineSwitching)
+            }
+        }
+    }
+
+    /// Mirrors `selectParakeetModelVariant` for the Nemotron build picker.
+    private func selectNemotronModelVariant(_ variant: NemotronModelVariant) {
+        guard viewModel.engine.nemotronModelVariant != variant,
+              !viewModel.engine.speechEngineSwitching else { return }
+        Task { @MainActor in
+            let availability = await viewModel.engine.refreshSpeechEngineSwitchAvailabilityNow()
+            guard availability == .available else {
+                viewModel.engine.speechEngineError = EngineSettingsViewModel.speechEngineSwitchUnavailableMessage(for: availability)
+                return
+            }
+            withAnimation(DesignSystem.Animation.contentSwap) {
+                viewModel.engine.nemotronModelVariant = variant
+            }
+        }
+    }
+
+    /// Cohere-only contextual card: where Cohere runs its model. The choice takes
+    /// effect the next time Cohere loads (the engine captures the policy at
+    /// construction), so the copy says so rather than implying an instant switch.
+    /// Mirrors `engineLanguageCard` (one contextual card, gated on the active
+    /// engine, `.transition(.opacity)`).
+    @ViewBuilder
+    private var engineCohereModelCard: some View {
+        @Bindable var engine = viewModel.engine
+        if engine.usesSpeechEngine(.cohere) {
+            SettingsCard(
+                title: "Cohere Performance",
+                subtitle: engineModelSubtitle(
+                    "GPU can finish Cohere batches faster after Core ML setup. Neural Engine avoids that setup wait. Changes apply next time Cohere loads.",
+                    for: .cohere
+                ),
+                icon: "bolt"
+            ) {
+                HStack(alignment: .center) {
+                    rowText(
+                        title: "Compute",
+                        detail: "Where Cohere runs its speech model."
+                    )
+                    Spacer(minLength: DesignSystem.Spacing.md)
+                    Picker("Compute", selection: $engine.cohereComputePolicy) {
+                        Text("Faster (GPU)").tag(CohereTranscribeEngine.ComputePolicy.gpu)
+                        Text("Balanced (ANE)").tag(CohereTranscribeEngine.ComputePolicy.ane)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .tint(DesignSystem.Colors.accent)
+                    .frame(width: 240)
+                }
+                if engine.cohereComputePolicyNeedsRelaunch {
+                    Divider()
+                    HStack(alignment: .center) {
+                        rowText(
+                            title: "Not applied yet",
+                            detail: viewModel.isMeetingRecordingActive
+                                ? "Finish the meeting recording, then relaunch to apply."
+                                : "Your change is saved but takes effect after MacParakeet relaunches."
+                        )
+                        Spacer(minLength: DesignSystem.Spacing.md)
+                        Button(coherePolicyRelaunchInFlight ? "Relaunching..." : "Relaunch to apply") {
+                            relaunchToApplyComputePolicy()
+                        }
+                        .parakeetAction(.secondary)
+                        .disabled(viewModel.isMeetingRecordingActive || coherePolicyRelaunchInFlight)
+                    }
+                }
+            }
+            .transition(.opacity)
+        }
+    }
+
+    /// Relaunch the app so a changed Cohere compute policy takes effect: the
+    /// engine captures its compute units at construction, so the new policy is
+    /// only read on the next load. Launches a fresh instance, then terminates
+    /// this one through the app's normal teardown. Gated on
+    /// `isMeetingRecordingActive` and `coherePolicyRelaunchInFlight` (both here
+    /// and on the button) so a relaunch cannot interrupt a recording or spawn
+    /// duplicate replacement instances — mirroring the `SparkleUpdateGuard` rule.
+    ///
+    /// This is the only deliberate `createsNewApplicationInstance` launch in
+    /// the app, so the new and old instances briefly coexist (~1–2 s until the
+    /// completion handler quits the old one). That overlap is intentional and
+    /// safe: the meeting gate above rules out the data-loss case, and the
+    /// shared GRDB store serializes with a busy-timeout, so the short window of
+    /// two readers/writers resolves without corruption.
+    private func relaunchToApplyComputePolicy() {
+        guard !viewModel.isMeetingRecordingActive, !coherePolicyRelaunchInFlight else { return }
+        coherePolicyRelaunchInFlight = true
+        // Force the persisted policy to flush before the replacement instance
+        // boots and reads `ComputePolicy.current()`. cfprefsd normally
+        // coordinates this across processes, but flushing here removes any
+        // ordering doubt so the fresh instance can't load a stale value.
+        UserDefaults.standard.synchronize()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(
+            at: Bundle.main.bundleURL,
+            configuration: configuration
+        ) { newInstance, error in
+            // Only terminate once the replacement instance is actually running.
+            // If the launch failed, leave this app running rather than quitting
+            // into nothing — the user can retry instead of being stranded.
+            guard newInstance != nil, error == nil else {
+                Task { @MainActor in
+                    coherePolicyRelaunchInFlight = false
+                }
+                return
+            }
+            Task { @MainActor in
+                NSApplication.shared.terminate(nil)
             }
         }
     }
 
     @ViewBuilder
     private var engineLanguageCard: some View {
-        if viewModel.speechEnginePreference == .whisper {
+        @Bindable var engine = viewModel.engine
+        if engine.usesSpeechEngine(.whisper) {
             SettingsCard(
                 title: "Whisper Language",
                 subtitle: "Auto-detect works for most files. Pin a language for faster startup or mixed-language audio.",
@@ -1785,7 +2982,7 @@ struct SettingsView: View {
                         .font(DesignSystem.Typography.body)
                     Spacer(minLength: DesignSystem.Spacing.md)
                     LanguagePickerButton(
-                        selection: $viewModel.whisperDefaultLanguage,
+                        selection: $engine.whisperDefaultLanguage,
                         isDisabled: false
                     )
                 }
@@ -1794,7 +2991,7 @@ struct SettingsView: View {
         }
     }
 
-    /// Status chip rolls up the worst severity across both engines via
+    /// Status chip rolls up the worst severity across engines via
     /// `SettingsStatusRules.localModelsCardStatus`. Inline action button
     /// only renders for actionable states; Repair / Re-download for healthy
     /// models tucks into a `…` menu so calm rows stay calm.
@@ -1810,10 +3007,22 @@ struct SettingsView: View {
                     title: "Parakeet",
                     detail: displayedParakeetModelStatusDetail,
                     status: displayedParakeetModelStatus,
-                    isWorking: viewModel.parakeetRepairing,
-                    actionsDisabled: viewModel.speechEngineSwitching,
+                    isWorking: viewModel.engine.parakeetRepairing,
+                    actionsDisabled: viewModel.engine.speechEngineSwitching,
                     primaryAction: displayedParakeetModelStatus == .preparing ? nil : parakeetPrimaryAction,
-                    overflowAction: displayedParakeetModelStatus == .preparing ? nil : parakeetOverflowAction
+                    overflowActions: displayedParakeetModelStatus == .preparing ? [] : parakeetOverflowActions
+                )
+
+                Divider()
+
+                modelStatusRow(
+                    title: "Nemotron",
+                    detail: displayedNemotronModelStatusDetail,
+                    status: displayedNemotronModelStatus,
+                    isWorking: viewModel.engine.nemotronDownloading,
+                    actionsDisabled: viewModel.engine.speechEngineSwitching,
+                    primaryAction: displayedNemotronModelStatus == .preparing ? nil : nemotronPrimaryAction,
+                    overflowActions: displayedNemotronModelStatus == .preparing ? [] : nemotronOverflowActions
                 )
 
                 Divider()
@@ -1822,103 +3031,215 @@ struct SettingsView: View {
                     title: "Whisper",
                     detail: displayedWhisperModelStatusDetail,
                     status: displayedWhisperModelStatus,
-                    isWorking: viewModel.whisperDownloading,
-                    actionsDisabled: viewModel.speechEngineSwitching,
+                    isWorking: viewModel.engine.whisperDownloading,
+                    actionsDisabled: viewModel.engine.speechEngineSwitching,
                     primaryAction: displayedWhisperModelStatus == .preparing ? nil : whisperPrimaryAction,
-                    overflowAction: displayedWhisperModelStatus == .preparing ? nil : whisperOverflowAction
+                    overflowActions: displayedWhisperModelStatus == .preparing ? [] : whisperOverflowActions
                 )
+
+                if shouldShowCohereModelRow {
+                    Divider()
+
+                    modelStatusRow(
+                        title: "Cohere",
+                        detail: displayedCohereModelStatusDetail,
+                        status: displayedCohereModelStatus,
+                        isWorking: viewModel.engine.cohereDownloading,
+                        actionsDisabled: viewModel.engine.speechEngineSwitching,
+                        primaryAction: displayedCohereModelStatus == .preparing ? nil : coherePrimaryAction,
+                        overflowActions: displayedCohereModelStatus == .preparing ? [] : cohereOverflowActions
+                    )
+                }
             }
         }
     }
 
     private var engineSelectorCardStatus: SettingsCardStatus? {
-        if viewModel.speechEngineSwitching {
-            let target = currentSpeechEngineSwitchTarget
-            let label = target == .whisper ? "Preparing Whisper" : "Switching to \(target.displayName)"
-            return SettingsCardStatus(.recommended, label: label)
+        if viewModel.engine.speechEngineSwitchStalled {
+            return SettingsCardStatus(.required, label: "Taking too long")
         }
-        if viewModel.speechEngineError != nil {
+        if viewModel.engine.speechEngineSwitchFinishingInBackground {
+            return SettingsCardStatus(.recommended, label: "Still compiling")
+        }
+        if viewModel.engine.speechEngineSwitching {
+            return SettingsCardStatus(.recommended, label: speechEngineSwitchTitle)
+        }
+        if viewModel.engine.speechEngineError != nil {
             return SettingsCardStatus(.required, label: "Action needed")
         }
         return nil
     }
 
     private var speechEngineSwitchBannerState: (title: String, detail: String)? {
-        guard viewModel.speechEngineSwitching else { return nil }
-        let target = currentSpeechEngineSwitchTarget
-        let phase = viewModel.speechEngineSwitchDetail ?? "Preparing speech engine..."
-        let title = target == .whisper ? "Preparing Whisper" : "Switching to \(target.displayName)"
+        if viewModel.engine.speechEngineSwitchFinishingInBackground,
+           !viewModel.engine.speechEngineSwitching,
+           let target = viewModel.engine.abandonedSpeechEngineSwitchTarget
+        {
+            return (
+                "Still compiling in the background",
+                EngineSettingsViewModel.finishingAbandonedSpeechEngineSwitchDetail(for: target)
+            )
+        }
+        guard viewModel.engine.speechEngineSwitching else { return nil }
+        if viewModel.engine.speechEngineSwitchStalled {
+            let detail = viewModel.engine.speechEngineSwitchDetail
+                ?? EngineSettingsViewModel.stalledSpeechEngineSwitchDetail(
+                    for: currentSpeechEngineSwitchTarget
+                )
+            return ("This is taking too long", detail)
+        }
+        let phase = viewModel.engine.speechEngineSwitchDetail ?? "Preparing speech engine..."
         return (
-            title,
+            speechEngineSwitchTitle,
             "\(phase) Dictation, file transcription, and meetings pause until this finishes."
         )
+    }
+
+    /// Title for the switch banner / status chip. A Parakeet/Nemotron *build*
+    /// swap keeps the engine selection unchanged, so "Switching to …" would be
+    /// wrong — show "Updating … model" instead.
+    private var speechEngineSwitchTitle: String {
+        if viewModel.engine.isParakeetVariantSwitch {
+            return "Updating Parakeet model"
+        }
+        if viewModel.engine.isNemotronVariantSwitch {
+            return "Updating Nemotron model"
+        }
+        let target = currentSpeechEngineSwitchTarget
+        switch target {
+        case .parakeet:
+            return "Switching to Parakeet"
+        case .nemotron:
+            return "Preparing Nemotron"
+        case .whisper:
+            return "Preparing Whisper"
+        case .cohere:
+            return "Preparing Cohere"
+        }
     }
 
     private var enginesModelsCardStatus: SettingsCardStatus? {
         SettingsStatusRules.localModelsCardStatus(
             parakeet: displayedParakeetModelStatus,
+            nemotron: displayedNemotronModelStatus,
             whisper: displayedWhisperModelStatus,
-            activeEngine: viewModel.speechEnginePreference
+            cohere: displayedCohereModelStatus,
+            cohereEnabled: shouldShowCohereModelRow,
+            activeEngine: viewModel.engine.speechEnginePreference
         )
     }
 
+    private var shouldShowCohereModelRow: Bool {
+        AppFeatures.cohereEngineEnabled || viewModel.engine.usesSpeechEngine(.cohere)
+    }
+
     private var currentSpeechEngineSwitchTarget: SpeechEnginePreference {
-        viewModel.speechEngineSwitchTarget ?? viewModel.speechEnginePreference
+        viewModel.engine.speechEngineSwitchTarget ?? viewModel.engine.speechEnginePreference
     }
 
     private func engineSwitchUnavailableReason(for engine: SpeechEnginePreference) -> String? {
-        guard viewModel.speechEnginePreference != engine else { return nil }
-        return viewModel.speechEngineSwitchUnavailableMessage
+        guard viewModel.engine.speechEnginePreference != engine else { return nil }
+        if engine == .cohere, !viewModel.engine.cohereMeetsMemoryRequirement {
+            return EngineSettingsViewModel.cohereInsufficientMemoryMessage
+        }
+        return viewModel.engine.speechEngineSwitchUnavailableMessage
     }
 
     private var displayedParakeetModelStatus: SettingsViewModel.LocalModelStatus {
-        guard viewModel.speechEngineSwitching,
+        guard viewModel.engine.speechEngineSwitching,
               currentSpeechEngineSwitchTarget == .parakeet else {
-            return viewModel.parakeetStatus
+            return viewModel.engine.parakeetStatus
         }
         return .preparing
     }
 
     private var displayedParakeetModelStatusDetail: String {
-        guard viewModel.speechEngineSwitching,
+        guard viewModel.engine.speechEngineSwitching,
               currentSpeechEngineSwitchTarget == .parakeet else {
-            return viewModel.parakeetStatusDetail
+            return viewModel.engine.parakeetStatusDetail
         }
-        return viewModel.speechEngineSwitchDetail ?? "Loading Parakeet model on Neural Engine..."
+        return viewModel.engine.speechEngineSwitchDetail ?? "Loading Parakeet with Core ML..."
     }
 
     private var displayedWhisperModelStatus: SettingsViewModel.LocalModelStatus {
-        guard viewModel.speechEngineSwitching,
+        guard viewModel.engine.speechEngineSwitching,
               currentSpeechEngineSwitchTarget == .whisper else {
-            return viewModel.whisperModelStatus
+            return viewModel.engine.whisperModelStatus
         }
         return .preparing
     }
 
     private var displayedWhisperModelStatusDetail: String {
-        guard viewModel.speechEngineSwitching,
+        guard viewModel.engine.speechEngineSwitching,
               currentSpeechEngineSwitchTarget == .whisper else {
-            return viewModel.whisperModelStatusDetail
+            return viewModel.engine.whisperModelStatusDetail
         }
-        return viewModel.speechEngineSwitchDetail ?? "Optimizing Whisper for this Mac..."
+        return viewModel.engine.speechEngineSwitchDetail ?? "Optimizing Whisper for this Mac..."
+    }
+
+    private var displayedNemotronModelStatus: SettingsViewModel.LocalModelStatus {
+        guard viewModel.engine.speechEngineSwitching,
+              currentSpeechEngineSwitchTarget == .nemotron else {
+            return viewModel.engine.nemotronModelStatus
+        }
+        return .preparing
+    }
+
+    private var displayedCohereModelStatus: SettingsViewModel.LocalModelStatus {
+        guard viewModel.engine.speechEngineSwitching,
+              currentSpeechEngineSwitchTarget == .cohere else {
+            return viewModel.engine.cohereModelStatus
+        }
+        return .preparing
+    }
+
+    private var displayedCohereModelStatusDetail: String {
+        guard viewModel.engine.speechEngineSwitching,
+              currentSpeechEngineSwitchTarget == .cohere else {
+            return viewModel.engine.cohereModelStatusDetail
+        }
+        return viewModel.engine.speechEngineSwitchDetail ?? "Loading Cohere with Core ML..."
+    }
+
+    private var displayedNemotronModelStatusDetail: String {
+        guard viewModel.engine.speechEngineSwitching,
+              currentSpeechEngineSwitchTarget == .nemotron else {
+            return viewModel.engine.nemotronModelStatusDetail
+        }
+        return viewModel.engine.speechEngineSwitchDetail ?? "Loading \(viewModel.engine.nemotronModelVariant.modelName) with Core ML..."
     }
 
     private func speechEngineSwitchBanner(title: String, detail: String) -> some View {
-        HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
-            ProgressView()
-                .controlSize(.small)
-                .frame(width: 18, height: 18)
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            HStack(alignment: .top, spacing: DesignSystem.Spacing.md) {
+                if viewModel.engine.speechEngineSwitchStalled {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DesignSystem.Colors.warningAmber)
+                        .frame(width: 18, height: 18)
+                } else {
+                    ParakeetSpinner(.inline)
+                        .frame(width: 18, height: 18)
+                }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(DesignSystem.Typography.bodySmall.weight(.semibold))
-                Text(detail)
-                    .font(DesignSystem.Typography.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(DesignSystem.Typography.bodySmall.weight(.semibold))
+                    Text(detail)
+                        .font(DesignSystem.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: DesignSystem.Spacing.md)
             }
 
-            Spacer(minLength: DesignSystem.Spacing.md)
+            if viewModel.engine.speechEngineSwitchStalled {
+                Button("Use previous engine") {
+                    viewModel.engine.leaveStalledSpeechEngineSwitch()
+                }
+                .parakeetAction(.secondary)
+                .help("Restores the previous engine in Settings. Core ML keeps compiling and is not cancelled. Speech stays paused until that finishes.")
+            }
         }
         .padding(.horizontal, DesignSystem.Spacing.md)
         .padding(.vertical, DesignSystem.Spacing.sm)
@@ -1930,24 +3251,26 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
                 .strokeBorder(DesignSystem.Colors.warningAmber.opacity(0.28), lineWidth: 0.5)
         )
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(
+            children: viewModel.engine.speechEngineSwitchStalled ? .contain : .combine
+        )
     }
 
-    /// Routes a tile click through `speechEnginePreference`. The VM's setter
-    /// validates (e.g. would revert if Whisper isn't downloaded), but we
-    /// pre-empt that case in `handleWhisperTileTap` so the user never sees
-    /// the briefly-selected-then-reverted state.
+    /// Routes a tile click through a confirmation step. The VM's eventual
+    /// setter still validates and performs the actual switch, but the first tap
+    /// no longer starts a potentially multi-minute engine reload by surprise.
     private func selectEngine(_ engine: SpeechEnginePreference) {
-        guard viewModel.speechEnginePreference != engine,
-              !viewModel.speechEngineSwitching else { return }
+        guard viewModel.engine.speechEnginePreference != engine,
+              !viewModel.engine.speechEngineSwitching,
+              viewModel.engine.pendingSpeechEngineSwitchConfirmation == nil else { return }
         Task { @MainActor in
-            let availability = await viewModel.refreshSpeechEngineSwitchAvailabilityNow()
+            let availability = await viewModel.engine.refreshSpeechEngineSwitchAvailabilityNow()
             guard availability == .available else {
-                viewModel.speechEngineError = SettingsViewModel.speechEngineSwitchUnavailableMessage(for: availability)
+                viewModel.engine.speechEngineError = EngineSettingsViewModel.speechEngineSwitchUnavailableMessage(for: availability)
                 return
             }
             withAnimation(DesignSystem.Animation.contentSwap) {
-                viewModel.speechEnginePreference = engine
+                viewModel.engine.requestSpeechEngineSwitchConfirmation(to: engine)
             }
         }
     }
@@ -1965,17 +3288,63 @@ struct SettingsView: View {
     /// The banner stays mounted across `.notDownloaded` → `.repairing` →
     /// terminal state so the action surface doesn't blink out on click.
     private var whisperDownloadBannerState: (mode: EngineDownloadBanner.Mode, subtitle: String)? {
-        guard viewModel.speechEnginePreference == .whisper else { return nil }
-        if viewModel.whisperDownloading {
-            return (.downloading, viewModel.whisperModelStatusDetail)
+        guard viewModel.engine.speechEnginePreference == .whisper else { return nil }
+        if viewModel.engine.whisperDownloading {
+            return (.downloading, viewModel.engine.whisperModelStatusDetail)
         }
-        switch viewModel.whisperModelStatus {
+        switch viewModel.engine.whisperModelStatus {
         case .notDownloaded:
-            return (.download, "632 MB · downloads once, runs locally afterwards")
+            let size = approximateDownloadSize(for: whisperModelLifecycle, fallback: "632 MB")
+            return (.download, "\(size) · broad-language file and retranscription fallback")
         case .repairing:
-            return (.downloading, viewModel.whisperModelStatusDetail)
+            return (.downloading, viewModel.engine.whisperModelStatusDetail)
         case .failed:
-            return (.retry, viewModel.whisperModelStatusDetail)
+            return (.retry, viewModel.engine.whisperModelStatusDetail)
+        case .ready, .notLoaded, .preparing, .checking, .unknown:
+            return nil
+        }
+    }
+
+    private var nemotronDownloadBannerState: (mode: EngineDownloadBanner.Mode, subtitle: String)? {
+        guard viewModel.engine.speechEnginePreference == .nemotron else { return nil }
+        if viewModel.engine.nemotronDownloading {
+            return (.downloading, viewModel.engine.nemotronModelStatusDetail)
+        }
+        switch viewModel.engine.nemotronModelStatus {
+        case .notDownloaded:
+            let lifecycle = nemotronModelLifecycle(for: viewModel.engine.nemotronModelVariant)
+            let size = approximateDownloadSize(
+                for: lifecycle,
+                fallback: viewModel.engine.nemotronModelVariant.approximateDownloadSize
+            )
+            let qualityNote = nemotronUsesFixedLanguage(viewModel.engine.nemotronModelVariant)
+                ? "quality still being validated"
+                : "quality varies by language"
+            return (.download, "\(size) · Beta streaming model, \(qualityNote)")
+        case .repairing:
+            return (.downloading, viewModel.engine.nemotronModelStatusDetail)
+        case .failed:
+            return (.retry, viewModel.engine.nemotronModelStatusDetail)
+        case .ready, .notLoaded, .preparing, .checking, .unknown:
+            return nil
+        }
+    }
+
+    private var cohereDownloadBannerState: (mode: EngineDownloadBanner.Mode, subtitle: String)? {
+        guard viewModel.engine.speechEnginePreference == .cohere else {
+            return nil
+        }
+        if viewModel.engine.cohereDownloading {
+            return (.downloading, viewModel.engine.cohereModelStatusDetail)
+        }
+        switch viewModel.engine.cohereModelStatus {
+        case .notDownloaded:
+            let size = sentenceStartDownloadSize(for: cohereModelLifecycle, fallback: "About 2.1 GB")
+            return (.download, "\(size) · local batch transcripts, no preview or timestamps")
+        case .repairing:
+            return (.downloading, viewModel.engine.cohereModelStatusDetail)
+        case .failed:
+            return (.retry, viewModel.engine.cohereModelStatusDetail)
         case .ready, .notLoaded, .preparing, .checking, .unknown:
             return nil
         }
@@ -1989,31 +3358,65 @@ struct SettingsView: View {
     /// usually settle within a frame, so we let those fall through to the
     /// VM's normal accept/revert path rather than rejecting prematurely.
     private func handleWhisperTileTap() {
-        switch viewModel.whisperModelStatus {
+        switch viewModel.engine.whisperModelStatus {
         case .ready, .notLoaded:
             selectEngine(.whisper)
         case .notDownloaded:
-            viewModel.speechEngineError = "Download the Whisper model from Local Models below before switching engines."
+            viewModel.engine.speechEngineError = "Download the Whisper model from Local Models below before switching engines."
         case .repairing:
-            viewModel.speechEngineError = "Whisper model is downloading — switch engines once it finishes."
+            viewModel.engine.speechEngineError = "Whisper model is downloading — switch engines once it finishes."
         case .preparing:
-            viewModel.speechEngineError = "Whisper is preparing for this Mac — switch engines once it finishes."
+            viewModel.engine.speechEngineError = "Whisper is preparing for this Mac — switch engines once it finishes."
         case .failed:
-            viewModel.speechEngineError = "Whisper model failed to load — retry below."
+            viewModel.engine.speechEngineError = "Whisper model failed to load — retry below."
         case .checking, .unknown:
             selectEngine(.whisper)
         }
     }
 
+    private func handleNemotronTileTap() {
+        switch viewModel.engine.nemotronModelStatus {
+        case .ready, .notLoaded:
+            selectEngine(.nemotron)
+        case .notDownloaded:
+            viewModel.engine.speechEngineError = "Download the \(viewModel.engine.nemotronModelVariant.displayName) Nemotron model below before switching engines."
+        case .repairing:
+            viewModel.engine.speechEngineError = "Nemotron model is downloading — switch engines once it finishes."
+        case .preparing:
+            viewModel.engine.speechEngineError = "Nemotron is preparing for this Mac — switch engines once it finishes."
+        case .failed:
+            viewModel.engine.speechEngineError = "Nemotron model failed to load — retry below."
+        case .checking, .unknown:
+            selectEngine(.nemotron)
+        }
+    }
+
+    private func handleCohereTileTap() {
+        switch viewModel.engine.cohereModelStatus {
+        case .ready, .notLoaded:
+            selectEngine(.cohere)
+        case .notDownloaded:
+            viewModel.engine.speechEngineError = "Download Cohere Transcribe from Local Models below before switching engines."
+        case .repairing:
+            viewModel.engine.speechEngineError = "Cohere Transcribe is downloading — switch engines once it finishes."
+        case .preparing:
+            viewModel.engine.speechEngineError = "Cohere is preparing for this Mac — switch engines once it finishes."
+        case .failed:
+            viewModel.engine.speechEngineError = "Cohere Transcribe failed to load — retry below."
+        case .checking, .unknown:
+            selectEngine(.cohere)
+        }
+    }
+
     private var parakeetPrimaryAction: ModelRowAction? {
-        switch viewModel.parakeetStatus {
+        switch viewModel.engine.parakeetStatus {
         case .failed:
             return ModelRowAction(
                 label: "Retry",
                 isProminent: true,
                 help: "Re-run Parakeet setup and load the model again."
             ) {
-                viewModel.repairParakeetModel()
+                viewModel.engine.repairParakeetModel()
             }
         case .notDownloaded:
             return ModelRowAction(
@@ -2021,37 +3424,41 @@ struct SettingsView: View {
                 isProminent: true,
                 help: "Download and load the local Parakeet model."
             ) {
-                viewModel.repairParakeetModel()
+                viewModel.engine.repairParakeetModel()
             }
         default:
             return nil
         }
     }
 
-    private var parakeetOverflowAction: ModelRowAction? {
-        switch viewModel.parakeetStatus {
+    /// Parakeet's Local Models overflow keeps just "Repair…". Per-build delete
+    /// lives in the Parakeet Model card, where each build is listed with its own
+    /// download badge — that's the unambiguous place to remove the build you're
+    /// not using (this row represents whichever build is active).
+    private var parakeetOverflowActions: [ModelRowAction] {
+        switch viewModel.engine.parakeetStatus {
         case .ready, .notLoaded:
-            return ModelRowAction(
+            return [ModelRowAction(
                 label: "Repair…",
                 isProminent: false,
                 help: "Re-validate the Parakeet files and load the model again."
             ) {
-                viewModel.repairParakeetModel()
-            }
+                viewModel.engine.repairParakeetModel()
+            }]
         default:
-            return nil
+            return []
         }
     }
 
     private var whisperPrimaryAction: ModelRowAction? {
-        switch viewModel.whisperModelStatus {
+        switch viewModel.engine.whisperModelStatus {
         case .notDownloaded:
             return ModelRowAction(
                 label: "Download",
                 isProminent: true,
                 help: "Download Whisper Large v3 Turbo for multilingual transcription."
             ) {
-                viewModel.downloadWhisperModel()
+                viewModel.engine.downloadWhisperModel()
             }
         case .failed:
             return ModelRowAction(
@@ -2059,63 +3466,218 @@ struct SettingsView: View {
                 isProminent: true,
                 help: "Try downloading the Whisper model again."
             ) {
-                viewModel.downloadWhisperModel()
+                viewModel.engine.downloadWhisperModel()
             }
         default:
             return nil
         }
     }
 
-    private var whisperOverflowAction: ModelRowAction? {
-        switch viewModel.whisperModelStatus {
+    private var nemotronPrimaryAction: ModelRowAction? {
+        switch viewModel.engine.nemotronModelStatus {
+        case .notDownloaded:
+            return ModelRowAction(
+                label: "Download",
+                isProminent: true,
+                help: "Download the selected Nemotron build for local speech recognition."
+            ) {
+                viewModel.engine.downloadNemotronModel()
+            }
+        case .failed:
+            return ModelRowAction(
+                label: "Retry",
+                isProminent: true,
+                help: "Try downloading the Nemotron model again."
+            ) {
+                viewModel.engine.downloadNemotronModel()
+            }
+        default:
+            return nil
+        }
+    }
+
+    private var coherePrimaryAction: ModelRowAction? {
+        // No download/retry affordance on a Mac that can't run Cohere; the engine
+        // tile already explains the 16 GB requirement, and the VM guards the
+        // download path regardless.
+        guard viewModel.engine.cohereMeetsMemoryRequirement else { return nil }
+        switch viewModel.engine.cohereModelStatus {
+        case .notDownloaded:
+            return ModelRowAction(
+                label: "Download",
+                isProminent: true,
+                help: "Download Cohere Transcribe for local speech recognition."
+            ) {
+                viewModel.engine.downloadCohereModel()
+            }
+        case .failed:
+            return ModelRowAction(
+                label: "Retry",
+                isProminent: true,
+                help: "Try downloading Cohere Transcribe again."
+            ) {
+                viewModel.engine.downloadCohereModel()
+            }
+        default:
+            return nil
+        }
+    }
+
+    private var nemotronOverflowActions: [ModelRowAction] {
+        switch viewModel.engine.nemotronModelStatus {
+        case .ready, .notLoaded:
+            var actions = [ModelRowAction(
+                label: "Repair…",
+                isProminent: false,
+                help: "Re-check the Nemotron files and re-download any missing model assets."
+            ) {
+                viewModel.engine.downloadNemotronModel()
+            }]
+            if !viewModel.engine.usesSpeechEngine(.nemotron) {
+                actions.append(ModelRowAction(
+                    label: "Delete download…",
+                    isProminent: false,
+                    isDestructive: true,
+                    help: "Remove the selected Nemotron build's download from this Mac."
+                ) {
+                    pendingModelDeletion = .nemotron(viewModel.engine.nemotronModelVariant)
+                })
+            }
+            return actions
+        default:
+            return []
+        }
+    }
+
+    private var whisperOverflowActions: [ModelRowAction] {
+        switch viewModel.engine.whisperModelStatus {
         case .ready, .notLoaded:
             // Symmetric with Parakeet's "Repair…" — both engines surface the
             // same affordance to the user. Underneath, Parakeet re-runs warmup
             // (which downloads if files are missing); Whisper re-runs the
             // download (no-op via HuggingFace cache when files are intact).
             // The user shouldn't have to reason about that asymmetry.
-            return ModelRowAction(
+            var actions = [ModelRowAction(
                 label: "Repair…",
                 isProminent: false,
                 help: "Re-check the Whisper files and re-download any missing model assets."
             ) {
-                viewModel.downloadWhisperModel()
+                viewModel.engine.downloadWhisperModel()
+            }]
+            // Offer delete only when Whisper isn't the active engine — deleting
+            // the in-use model would force a silent re-download next time.
+            if !viewModel.engine.usesSpeechEngine(.whisper) {
+                actions.append(ModelRowAction(
+                    label: "Delete download…",
+                    isProminent: false,
+                    isDestructive: true,
+                    help: "Remove the configured Whisper model download from this Mac."
+                ) {
+                    pendingModelDeletion = .whisper
+                })
             }
+            return actions
         default:
-            return nil
+            return []
         }
     }
 
-    fileprivate struct ModelRowAction {
+    private var cohereOverflowActions: [ModelRowAction] {
+        var actions: [ModelRowAction] = []
+        switch viewModel.engine.cohereModelStatus {
+        case .ready, .notLoaded:
+            actions.append(ModelRowAction(
+                label: "Repair…",
+                isProminent: false,
+                help: "Re-check Cohere Transcribe files and re-download any missing model assets."
+            ) {
+                viewModel.engine.downloadCohereModel()
+            })
+        case .failed, .notDownloaded:
+            break
+        default:
+            return []
+        }
+        if viewModel.engine.canDeleteCohereModel,
+           !viewModel.engine.usesSpeechEngine(.cohere) {
+            actions.append(ModelRowAction(
+                label: "Delete download…",
+                isProminent: false,
+                isDestructive: true,
+                help: "Remove the Cohere Transcribe download from this Mac."
+            ) {
+                pendingModelDeletion = .cohere
+            })
+        }
+        return actions
+    }
+
+    fileprivate struct ModelRowAction: Identifiable {
+        var id: String { label }
         let label: String
         let isProminent: Bool
+        let isDestructive: Bool
         let help: String?
         let run: () -> Void
 
-        init(label: String, isProminent: Bool, help: String? = nil, run: @escaping () -> Void) {
+        init(
+            label: String,
+            isProminent: Bool,
+            isDestructive: Bool = false,
+            help: String? = nil,
+            run: @escaping () -> Void
+        ) {
             self.label = label
             self.isProminent = isProminent
+            self.isDestructive = isDestructive
             self.help = help
             self.run = run
         }
     }
 
-    /// Roll-up of the three permissions. `.required` if any feature gate is
-    /// missing; Screen Recording is required for meeting recording because the
-    /// runtime has no mic-only meeting fallback.
+    private struct ModelDeleteIconButton: View {
+        let helpText: String
+        let accessibilityLabel: String
+        let action: () -> Void
+
+        @State private var isHovered = false
+
+        var body: some View {
+            Button(role: .destructive, action: action) {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isHovered ? DesignSystem.Colors.errorRed : DesignSystem.Colors.textTertiary)
+                    .frame(width: 26, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isHovered ? DesignSystem.Colors.errorRed.opacity(0.10) : .clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .help(helpText)
+            .accessibilityLabel(accessibilityLabel)
+        }
+    }
+
+    /// Roll-up of the three permissions. `.required` if any core gate is
+    /// missing; Screen Recording is only required by meeting source modes that
+    /// capture system audio.
     private var permissionsCardStatus: SettingsCardStatus? {
         SettingsStatusRules.permissionsCardStatus(
             meetingRecordingEnabled: AppFeatures.meetingRecordingEnabled,
             microphoneGranted: viewModel.microphoneGranted,
             accessibilityGranted: viewModel.accessibilityGranted,
-            screenRecordingGranted: viewModel.screenRecordingGranted
+            screenRecordingGranted: viewModel.screenRecordingGranted,
+            meetingAudioSourceMode: viewModel.meetingAudioSourceMode
         )
     }
 
     private var permissionsCard: some View {
         let permissionsSubtitle = AppFeatures.meetingRecordingEnabled
-            ? "Microphone and Accessibility are required. Screen Recording is required for meetings."
-            : "Microphone and Accessibility are required."
+            ? "Dictation and meetings use these. File transcription does not."
+            : "Dictation uses these. File transcription does not."
 
         return SettingsCard(
             title: "Permissions",
@@ -2123,56 +3685,46 @@ struct SettingsView: View {
             icon: "lock.shield",
             status: permissionsCardStatus
         ) {
-            VStack(spacing: DesignSystem.Spacing.md) {
-                HStack {
-                    rowText(title: "Microphone", detail: "Required for voice capture.")
-                    Spacer()
+            VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
+                permissionStatusRow(
+                    title: "Microphone",
+                    detail: "Dictation and microphone meetings."
+                ) {
+                    if !viewModel.microphoneGranted {
+                        microphonePermissionActionButton
+                    }
                     permissionPill(granted: viewModel.microphoneGranted)
                 }
 
                 Divider()
 
-                HStack {
-                    rowText(title: "Accessibility", detail: "Required for global hotkey and paste.")
-                    Spacer()
+                permissionStatusRow(
+                    title: "Accessibility",
+                    detail: "Global hotkey and paste."
+                ) {
+                    if !viewModel.accessibilityGranted {
+                        permissionLink("Settings") {
+                            openAccessibilitySettings()
+                        }
+                    }
                     permissionPill(granted: viewModel.accessibilityGranted)
                 }
 
                 if AppFeatures.meetingRecordingEnabled {
                     Divider()
 
-                    HStack {
-                        rowText(
-                            title: "Screen & System Audio Recording",
-                            detail: "Required for meeting audio capture. MacParakeet never records your screen."
-                        )
-                        Spacer()
-                        permissionPill(granted: viewModel.screenRecordingGranted)
-                    }
-                }
-
-                let needsScreenRecordingAction = AppFeatures.meetingRecordingEnabled && !viewModel.screenRecordingGranted
-                if !viewModel.accessibilityGranted || needsScreenRecordingAction {
-                    Divider()
-                    HStack(spacing: DesignSystem.Spacing.sm) {
-                        if !viewModel.accessibilityGranted {
-                            Button("Open Accessibility Settings") {
-                                openAccessibilitySettings()
-                            }
-                            .parakeetAction(.primaryProminent)
-                        }
-
+                    let needsScreenRecordingAction = viewModel.meetingAudioSourceMode.capturesSystemAudio
+                        && !viewModel.screenRecordingGranted
+                    permissionStatusRow(
+                        title: "Screen & System Audio",
+                        detail: "Meetings that include other people's audio. MacParakeet does not record your screen."
+                    ) {
                         if needsScreenRecordingAction {
-                            Button("Enable meeting recording") {
+                            permissionLink("Allow") {
                                 viewModel.requestScreenRecordingAccess()
                             }
-                            .parakeetAction(.primaryProminent)
-
-                            Button("Open Screen Recording Settings") {
-                                viewModel.openScreenRecordingSystemSettings()
-                            }
-                            .parakeetAction(.secondary)
                         }
+                        screenRecordingPermissionPill
                     }
                 }
             }
@@ -2218,7 +3770,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("MacParakeet \(identity.version) (\(identity.buildNumber))")
                             .font(DesignSystem.Typography.body)
-                        Text("Fast, private voice for Mac")
+                        Text("Fast, private, local-first voice for Mac")
                             .font(DesignSystem.Typography.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -2278,6 +3830,31 @@ struct SettingsView: View {
         }
     }
 
+    /// One row: the explanation takes the remaining width, and the status pill is
+    /// always the trailing edge so every permission lines up. A missing
+    /// permission has one quiet action immediately beside its pill.
+    private func permissionStatusRow<Accessory: View>(
+        title: String,
+        detail: String,
+        @ViewBuilder accessory: () -> Accessory
+    ) -> some View {
+        HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+            rowText(title: title, detail: detail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .center, spacing: 10) {
+                accessory()
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func permissionLink(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(DesignSystem.Typography.caption.weight(.medium))
+            .foregroundStyle(DesignSystem.Colors.accent)
+    }
+
     private func metricTile(title: String, value: String, detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
@@ -2304,7 +3881,7 @@ struct SettingsView: View {
         isWorking: Bool,
         actionsDisabled: Bool = false,
         primaryAction: ModelRowAction?,
-        overflowAction: ModelRowAction?
+        overflowActions: [ModelRowAction]
     ) -> some View {
         HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
             VStack(alignment: .leading, spacing: 2) {
@@ -2328,15 +3905,19 @@ struct SettingsView: View {
                             isWorking: isWorking,
                             actionsDisabled: actionsDisabled
                         )
-                    } else if let overflow = overflowAction,
+                    } else if !overflowActions.isEmpty,
                               !actionsDisabled,
                               !isWorking,
                               status != .checking,
                               status != .repairing,
                               status != .preparing {
                         Menu {
-                            Button(overflow.label, action: overflow.run)
-                                .help(overflow.help ?? overflow.label)
+                            ForEach(overflowActions) { action in
+                                Button(role: action.isDestructive ? .destructive : nil, action: action.run) {
+                                    Text(action.label)
+                                }
+                                .help(action.help ?? action.label)
+                            }
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 13, weight: .semibold))
@@ -2345,11 +3926,10 @@ struct SettingsView: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
-                        .help(overflow.help ?? "More actions")
+                        .help(overflowActions.count == 1 ? (overflowActions[0].help ?? "More actions") : "More actions")
                         .accessibilityLabel("More actions")
                     } else if isWorking || status == .checking || status == .repairing || status == .preparing {
-                        ProgressView()
-                            .controlSize(.small)
+                        ParakeetSpinner(.inline)
                             .frame(width: 22, height: 22)
                     } else {
                         Color.clear.frame(width: 22, height: 22)
@@ -2410,12 +3990,41 @@ struct SettingsView: View {
                     detail: "Tap again to stop"
                 )
             }
+
+            if (!viewModel.pushToTalkHotkeyTrigger.isDisabled || !viewModel.hotkeyTrigger.isDisabled)
+                && !viewModel.dictationAIPolishHotkeyTrigger.isDisabled
+            {
+                Divider()
+                    .padding(.leading, 108)
+            }
+
+            if !viewModel.dictationAIPolishHotkeyTrigger.isDisabled {
+                modeShortcutRow(
+                    keys: [viewModel.dictationAIPolishHotkeyTrigger.shortSymbol],
+                    separator: nil,
+                    verb: "Tap",
+                    action: "AI polish",
+                    detail: "Cleans this dictation"
+                )
+            }
         }
         .padding(DesignSystem.Spacing.sm)
         .background(
             RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
                 .fill(DesignSystem.Colors.surfaceElevated)
         )
+    }
+
+    private var additionalShortcutsDetail: String {
+        let handsFree = viewModel.alternateHandsFreeHotkeyTrigger
+        let pushToTalk = viewModel.alternatePushToTalkHotkeyTrigger
+        var parts: [String] = []
+        if !pushToTalk.isDisabled { parts.append("Hold " + pushToTalk.displayName) }
+        if !handsFree.isDisabled {
+            let shared = HotkeyTrigger.isSharedDictationGesture(handsFree: handsFree, pushToTalk: pushToTalk)
+            parts.append((shared ? "Double-tap " : "Tap ") + handsFree.displayName)
+        }
+        return parts.isEmpty ? "Optional second shortcuts for another keyboard." : parts.joined(separator: " · ")
     }
 
     private var usesSharedDictationGesture: Bool {
@@ -2553,6 +4162,27 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private var screenRecordingPermissionPill: some View {
+        if viewModel.screenRecordingGranted || viewModel.meetingAudioSourceMode.capturesSystemAudio {
+            permissionPill(granted: viewModel.screenRecordingGranted)
+        } else {
+            HStack(spacing: 4) {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 10))
+                Text("Not needed")
+                    .font(DesignSystem.Typography.micro)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.secondary.opacity(0.1))
+            )
+        }
+    }
+
+    @ViewBuilder
     private func modelStatusPill(_ status: SettingsViewModel.LocalModelStatus) -> some View {
         let (icon, text, color): (String, String, Color) = switch status {
         case .unknown:
@@ -2613,9 +4243,98 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var microphonePermissionActionButton: some View {
+        if viewModel.microphoneStatus == .notDetermined {
+            permissionLink("Allow") {
+                viewModel.requestMicrophoneAccess()
+            }
+        } else {
+            permissionLink("Settings") {
+                viewModel.openMicrophoneSystemSettings()
+            }
+        }
+    }
+
     private func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+}
+
+struct SettingsMicrophoneHeader<Controls: View>: View {
+    let microphoneGranted: Bool
+    let statusText: String
+    @ViewBuilder var controls: () -> Controls
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: DesignSystem.Spacing.md) {
+                    heading
+                    Spacer(minLength: DesignSystem.Spacing.md)
+                    controls()
+                }
+                VStack(alignment: .leading, spacing: DesignSystem.Spacing.md) {
+                    heading
+                    controls()
+                }
+            }
+            Text(statusText)
+                .font(DesignSystem.Typography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var heading: some View {
+        HStack(spacing: DesignSystem.Spacing.sm) {
+            Image(systemName: "mic")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(DesignSystem.Colors.accent)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(DesignSystem.Colors.accent.opacity(0.12))
+                )
+                .accessibilityHidden(true)
+            Text("Microphone")
+                .font(DesignSystem.Typography.body.weight(.semibold))
+            SettingsStatusChip(
+                status: microphoneGranted ? .ok : .required,
+                label: microphoneGranted ? "Granted" : "Permission required"
+            )
+        }
+        .fixedSize()
+    }
+}
+
+/// Changes the arrangement without remounting the search field, so resizing
+/// preserves its focus and does not run its initial-focus blocker again.
+struct SettingsHeaderLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let layout = arrangement(for: proposal.width, subviews: subviews)
+        var layoutCache = layout.makeCache(subviews: subviews)
+        return layout.sizeThatFits(proposal: proposal, subviews: subviews, cache: &layoutCache)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let layout = arrangement(for: bounds.width, subviews: subviews)
+        var layoutCache = layout.makeCache(subviews: subviews)
+        layout.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &layoutCache)
+    }
+
+    private func arrangement(for width: CGFloat?, subviews: Subviews) -> AnyLayout {
+        let row = AnyLayout(HStackLayout(spacing: DesignSystem.Spacing.md))
+        var rowCache = row.makeCache(subviews: subviews)
+        let minimum = row.sizeThatFits(
+            proposal: ProposedViewSize(width: 0, height: nil), subviews: subviews, cache: &rowCache
+        )
+        if let width, width < minimum.width {
+            return AnyLayout(VStackLayout(alignment: .leading, spacing: DesignSystem.Spacing.sm))
+        }
+        return row
     }
 }

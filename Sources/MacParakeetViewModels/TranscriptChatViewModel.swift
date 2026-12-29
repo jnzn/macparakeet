@@ -39,6 +39,8 @@ public final class TranscriptChatViewModel {
     // Multi-conversation state
     public var conversations: [ChatConversation] = []
     public var currentConversation: ChatConversation?
+    /// Live/unsaved chats keep their UUID when promoted to a stored conversation.
+    private var unsavedConversationID = UUID()
     public var showConversationPicker: Bool = false
 
     // Model selection state
@@ -52,6 +54,10 @@ public final class TranscriptChatViewModel {
     public private(set) var askProviderOptions: [AskProviderOption] = []
     public var selectedAskProviderID: String = "default"
     private var askProvidersTask: Task<Void, Never>?
+    /// Test seam for the catalog's real-availability check (see
+    /// `AskProviderCatalog.appleOnDeviceAvailable`); nil in production uses
+    /// the real check.
+    private var appleOnDeviceAvailableOverride: (@Sendable () -> Bool)?
 
     private var llmService: LLMServiceProtocol?
     private var llmClient: LLMClientProtocol?
@@ -82,6 +88,7 @@ public final class TranscriptChatViewModel {
     private var chatHistory: [ChatMessage] = []
     private var streamingTask: Task<Void, Never>?
     private var modelListTask: Task<Void, Never>?
+    private var displayedModelRoute: LLMModelSelectionRoute?
     private var streamingAssistantID: UUID?
     private let logger = Logger(subsystem: "com.macparakeet.viewmodels", category: "TranscriptChatViewModel")
 
@@ -112,6 +119,16 @@ public final class TranscriptChatViewModel {
         return askProviderOptions.first(where: { $0.id == selectedAskProviderID })?.context
     }
 
+    /// True when a per-conversation provider override (Apple On-Device, a
+    /// cloud key, a CLI tool…) is what's actually answering. The persisted
+    /// global provider's model list (`availableModels`/`currentModelName`,
+    /// which `selectModel` writes back to `LLMConfigStore`) doesn't describe
+    /// the active provider then, so the model-name selector must not be
+    /// shown — it would list, and could rewrite, the wrong provider's model.
+    public var hasActiveAskOverride: Bool {
+        selectedOverrideContext != nil
+    }
+
     /// Rebuild the list of providers the user can pick for this Ask. Touches the
     /// Keychain + probes PATH, so it runs off the main actor and caches.
     public func refreshAskProviders() {
@@ -119,11 +136,15 @@ public final class TranscriptChatViewModel {
             askProviderOptions = []
             return
         }
+        let appleOnDeviceAvailable = appleOnDeviceAvailableOverride
         askProvidersTask?.cancel()
         askProvidersTask = Task { @MainActor [weak self] in
             let catalog = AskProviderCatalog(
                 configStore: configStore,
-                cliResolver: { binary in LocalCLIExecutor().resolve(binary: binary) != nil }
+                cliResolver: { binary in LocalCLIExecutor().resolve(binary: binary) != nil },
+                appleOnDeviceAvailable: appleOnDeviceAvailable ?? {
+                    AppFeatures.isAppleOnDeviceLLMVisible() && FoundationModelsLLMClient.isAvailable
+                }
             )
             let options = await Task.detached(priority: .utility) {
                 catalog.availableOptions()
@@ -145,7 +166,8 @@ public final class TranscriptChatViewModel {
         configStore: LLMConfigStoreProtocol? = nil,
         llmClient: LLMClientProtocol? = nil,
         conversationRepo: ChatConversationRepositoryProtocol? = nil,
-        cliConfigStore: LocalCLIConfigStore = LocalCLIConfigStore()
+        cliConfigStore: LocalCLIConfigStore = LocalCLIConfigStore(),
+        appleOnDeviceAvailable: (@Sendable () -> Bool)? = nil
     ) {
         self.llmService = llmService
         self.llmClient = llmClient
@@ -154,21 +176,34 @@ public final class TranscriptChatViewModel {
         self.configStore = configStore
         self.conversationRepo = conversationRepo
         self.cliConfigStore = cliConfigStore
+        self.appleOnDeviceAvailableOverride = appleOnDeviceAvailable
         refreshModelInfo()
         refreshAskProviders()
     }
 
     public func refreshModelInfo() {
         modelListTask?.cancel()
-        guard let configStore, let config = try? configStore.loadConfig() else {
+        let loadedRoute: LLMModelSelectionRoute?
+        do {
+            loadedRoute = try configStore?.loadRouteMetadata(for: .analysis)
+        } catch {
+            // A brief competing writer must not permanently disable the picker.
+            // The conditional write still revalidates this retained snapshot.
+            return
+        }
+        displayedModelRoute = nil
+        guard let configStore, let route = loadedRoute else {
             currentModelName = ""
             currentProviderID = nil
             availableModels = []
             return
         }
+        displayedModelRoute = route
+        let config = route.config
         currentProviderID = config.id
         if config.id == .localCLI {
-            let displayName = cliConfigStore
+            let displayName =
+                cliConfigStore
                 .flatMap { $0.load() }
                 .map { LocalCLITemplate.displayName(for: $0.commandTemplate) }
                 ?? "Custom CLI"
@@ -179,14 +214,31 @@ public final class TranscriptChatViewModel {
 
         currentModelName = config.modelName
         availableModels = LLMModelAvailability.pickerModels(for: config, discoveredModels: [])
-        refreshAvailableModels(for: config)
+        // Discovery needs credentials, but picker identity and writes never do.
+        let discoveryConfig = try? configStore.loadConfig(for: .analysis)
+        if let discoveryConfig,
+            LLMModelSelectionRoute(config: discoveryConfig, isOverride: route.isOverride) == route
+        {
+            refreshAvailableModels(for: discoveryConfig)
+        }
+    }
+
+    public var canSelectModel: Bool {
+        configStore != nil && currentProviderID != nil
+            && currentProviderID != .localCLI && currentProviderID != .appleIntelligence
+            && !isStreaming
     }
 
     public func selectModel(_ modelName: String) {
-        guard let configStore, currentProviderID != .localCLI else { return }
+        guard let configStore, canSelectModel else { return }
         do {
-            try configStore.updateModelName(modelName)
-            currentModelName = modelName
+            guard let displayedModelRoute,
+                try configStore.updateModelName(modelName, for: .analysis, expected: displayedModelRoute)
+            else {
+                refreshModelInfo()
+                return
+            }
+            refreshModelInfo()
             onModelChanged?()
         } catch {
             refreshModelInfo()
@@ -197,7 +249,8 @@ public final class TranscriptChatViewModel {
         modelListTask = LLMModelAvailability.refreshPickerModelsTask(
             for: config,
             llmClient: llmClient,
-            configStore: configStore
+            configStore: configStore,
+            task: .analysis
         ) { [weak self] models in
             self?.availableModels = models
         }
@@ -244,7 +297,8 @@ public final class TranscriptChatViewModel {
                 return
             }
             let title = String(text.prefix(50))
-            let conversation = ChatConversation(transcriptionId: transcriptionId, title: title)
+            let conversation = ChatConversation(
+                id: unsavedConversationID, transcriptionId: transcriptionId, title: title)
             do {
                 try conversationRepo.save(conversation)
                 currentConversation = conversation
@@ -278,8 +332,9 @@ public final class TranscriptChatViewModel {
     public func regenerateLastResponse() {
         guard !isStreaming, llmService != nil else { return }
         guard let last = messages.last,
-              last.role == .assistant,
-              !last.isStreaming else { return }
+            last.role == .assistant,
+            !last.isStreaming
+        else { return }
         guard chatHistory.last?.role == .assistant else { return }
 
         // Pop the assistant turn from both the visible thread and persisted
@@ -291,9 +346,10 @@ public final class TranscriptChatViewModel {
         errorMessage = nil
 
         guard let trailingUser = chatHistory.last,
-              trailingUser.role == .user,
-              let visibleUser = messages.last,
-              visibleUser.role == .user else { return }
+            trailingUser.role == .user,
+            let visibleUser = messages.last,
+            visibleUser.role == .user
+        else { return }
         let userPrompt = trailingUser.modelPromptOverride ?? visibleUser.modelPromptOverride ?? trailingUser.content
         let historyForRequest = Array(chatHistory.dropLast())
 
@@ -322,24 +378,31 @@ public final class TranscriptChatViewModel {
 
         // Capture context so the task can persist independently if detached (e.g. user clicks New Chat)
         let capturedConversationId = currentConversation?.id
+        let requestConversationID = capturedConversationId ?? unsavedConversationID
         let capturedHistory = chatHistory
         let repo = conversationRepo
 
         streamingTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var accumulated = ""
+            var coalescer = StreamingTextCoalescer(interval: .milliseconds(33))
             do {
                 let stream = effectiveService.chatStream(
                     question: question,
                     transcript: transcript,
                     userNotes: userNotes,
                     history: historyForRequest,
-                    source: chatSource
+                    source: chatSource,
+                    conversationID: requestConversationID
                 )
                 for try await token in stream {
                     accumulated += token
-                    // UI update — silently no-ops if message was removed (detached)
-                    if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+                    // Keep every token in the authoritative response, but bound
+                    // message-list/Markdown invalidation just as generated results do.
+                    if coalescer.append(token, at: .now) != nil,
+                        streamingAssistantID == assistantID,
+                        let idx = messages.firstIndex(where: { $0.id == assistantID })
+                    {
                         messages[idx].content = accumulated
                     }
                 }
@@ -356,8 +419,13 @@ public final class TranscriptChatViewModel {
                 let assistantMsg = ChatMessage(role: .assistant, content: accumulated)
 
                 if streamingAssistantID == assistantID {
-                    // Still the active task — normal UI update and persistence
+                    // Publish the complete response before marking it finished.
+                    // Cancellation/failure still discard partial replies; detached
+                    // conversations persist the full accumulated text below.
                     if let idx = messages.firstIndex(where: { $0.id == assistantID }) {
+                        if messages[idx].content != accumulated {
+                            messages[idx].content = accumulated
+                        }
                         messages[idx].isStreaming = false
                     }
                     chatHistory.append(assistantMsg)
@@ -477,7 +545,7 @@ public final class TranscriptChatViewModel {
 
         let firstUser = chatHistory.first(where: { $0.role == .user })?.content ?? "Meeting chat"
         let title = String(firstUser.prefix(50))
-        let conversation = ChatConversation(transcriptionId: transcriptionId, title: title)
+        let conversation = ChatConversation(id: unsavedConversationID, transcriptionId: transcriptionId, title: title)
 
         do {
             try conversationRepo.save(conversation)
@@ -498,6 +566,7 @@ public final class TranscriptChatViewModel {
         self.transcriptText = text
         self.transcriptionId = transcriptionId
         self.streamingAssistantID = nil
+        unsavedConversationID = UUID()
 
         guard let transcriptionId else {
             messages.removeAll()
@@ -554,6 +623,7 @@ public final class TranscriptChatViewModel {
         errorMessage = nil
         inputText = ""
         currentConversation = nil
+        unsavedConversationID = UUID()
 
         Telemetry.send(.chatConversationCreated)
         notifyConversationsChanged()
@@ -596,6 +666,7 @@ public final class TranscriptChatViewModel {
                 messages.removeAll()
                 chatHistory.removeAll()
                 currentConversation = nil
+                unsavedConversationID = UUID()
             }
             errorMessage = nil
             inputText = ""
@@ -632,6 +703,7 @@ public final class TranscriptChatViewModel {
         errorMessage = nil
         inputText = ""
         currentConversation = nil
+        unsavedConversationID = UUID()
 
         notifyConversationsChanged()
     }
@@ -661,7 +733,8 @@ public final class TranscriptChatViewModel {
 
     private func discardEmptyCurrentConversation() {
         guard let current = currentConversation,
-              current.messages == nil || current.messages?.isEmpty == true else { return }
+            current.messages == nil || current.messages?.isEmpty == true
+        else { return }
 
         guard let conversationRepo else {
             logger.error("Missing conversationRepo in discardEmptyCurrentConversation")

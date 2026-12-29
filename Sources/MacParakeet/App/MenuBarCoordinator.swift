@@ -3,6 +3,33 @@ import UniformTypeIdentifiers
 import MacParakeetCore
 import MacParakeetViewModels
 
+struct MenuBarStatusItemState: Equatable {
+    enum Transition: Equatable {
+        case none
+        case install(BreathWaveIcon.MenuBarState)
+        case remove
+        case update(BreathWaveIcon.MenuBarState)
+    }
+
+    private(set) var isVisible = false
+    private(set) var iconState: BreathWaveIcon.MenuBarState = .idle
+
+    mutating func setVisible(_ shouldBeVisible: Bool) -> Transition {
+        guard shouldBeVisible != isVisible else { return .none }
+        isVisible = shouldBeVisible
+        return shouldBeVisible ? .install(iconState) : .remove
+    }
+
+    mutating func updateIcon(_ state: BreathWaveIcon.MenuBarState) -> Transition {
+        iconState = state
+        return isVisible ? .update(state) : .none
+    }
+
+    mutating func markInstallationFailed() {
+        isVisible = false
+    }
+}
+
 @MainActor
 final class MenuBarCoordinator: NSObject, NSMenuDelegate {
     private let transcriptionViewModel: TranscriptionViewModel
@@ -13,6 +40,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
     private let fileTranscriptionHotkeyTriggerProvider: () -> HotkeyTrigger
     private let youtubeTranscriptionHotkeyTriggerProvider: () -> HotkeyTrigger
     private let meetingRecordingActiveProvider: () -> Bool
+    private let liveMeetingPanelAvailableProvider: () -> Bool
     private let voiceMemoHotkeyTriggerProvider: () -> HotkeyTrigger
     private let voiceMemoActiveProvider: () -> Bool
     private let dictationCaptureActiveProvider: () -> Bool
@@ -22,12 +50,22 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
     private let onNewTranscription: () -> Void
     private let onStartDictation: () -> Void
     private let onToggleMeetingRecording: () -> Void
+    private let onOpenLiveMeetingPanel: () -> Void
     private let onToggleVoiceMemo: () -> Void
     private let onCreateTransform: () -> Void
     private let onQuit: () -> Void
     private let onShowAboutPanel: () -> Void
+    var onPrepareMenuBarTransforms: ((SelectionCaptureTarget?) -> Void)?
+    var onRunMenuBarTransform: ((UUID) -> Void)?
+    var menuBarTransformsProvider: (() -> [MenuBarTransformListing])?
+    var onVoiceControl: (() -> Void)?
+    var onInteractionBusy: (() -> Void)?
 
     private var statusItem: NSStatusItem?
+    private var statusItemMouseDownMonitor: Any?
+    private var stagedFrontmostApplication: SelectionCaptureTarget?
+    private var didStageFrontmostApplication = false
+    private var statusItemState = MenuBarStatusItemState()
     private var newTranscriptionMenuItem: NSMenuItem?
     private var startDictationMenuItem: NSMenuItem?
     private var createTransformMenuItem: NSMenuItem?
@@ -35,11 +73,24 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
     private var recentDictationsMenuItem: NSMenuItem?
     private var pasteLastTransformMenuItem: NSMenuItem?
     private var recentTransformsMenuItem: NSMenuItem?
+    private var runTransformsMenuItem: NSMenuItem?
     private var recordMeetingMenuItems: [NSMenuItem] = []
+    private var openLiveMeetingPanelMenuItem: NSMenuItem?
     private var recordVoiceMemoMenuItems: [NSMenuItem] = []
     private var transcribeFileMenuItems: [NSMenuItem] = []
     private var transcribeYouTubeMenuItems: [NSMenuItem] = []
     private var hotkeyMenuItem: NSMenuItem?
+    /// "Cohere Language ▸" submenu — only shown while Cohere is the active engine
+    /// (Cohere has no auto-detect, so the language must be chosen).
+    private var cohereLanguageMenuItem: NSMenuItem?
+
+    struct MeetingRecordingMenuPresentation: Equatable {
+        let recordingTitle: String
+        let recordingEnabled: Bool
+        let openLiveMeetingPanelHidden: Bool
+        let openLiveMeetingPanelEnabled: Bool
+    }
+
     private var processingMenuItem: NSMenuItem?
 
     /// Number of meetings transcribing in the background, and the flow's own
@@ -57,6 +108,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         fileTranscriptionHotkeyTriggerProvider: @escaping () -> HotkeyTrigger,
         youtubeTranscriptionHotkeyTriggerProvider: @escaping () -> HotkeyTrigger,
         meetingRecordingActiveProvider: @escaping () -> Bool,
+        liveMeetingPanelAvailableProvider: @escaping () -> Bool,
         voiceMemoHotkeyTriggerProvider: @escaping () -> HotkeyTrigger,
         voiceMemoActiveProvider: @escaping () -> Bool,
         dictationCaptureActiveProvider: @escaping () -> Bool,
@@ -66,6 +118,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         onNewTranscription: @escaping () -> Void,
         onStartDictation: @escaping () -> Void,
         onToggleMeetingRecording: @escaping () -> Void,
+        onOpenLiveMeetingPanel: @escaping () -> Void,
         onToggleVoiceMemo: @escaping () -> Void,
         onCreateTransform: @escaping () -> Void,
         onQuit: @escaping () -> Void,
@@ -79,6 +132,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         self.fileTranscriptionHotkeyTriggerProvider = fileTranscriptionHotkeyTriggerProvider
         self.youtubeTranscriptionHotkeyTriggerProvider = youtubeTranscriptionHotkeyTriggerProvider
         self.meetingRecordingActiveProvider = meetingRecordingActiveProvider
+        self.liveMeetingPanelAvailableProvider = liveMeetingPanelAvailableProvider
         self.voiceMemoHotkeyTriggerProvider = voiceMemoHotkeyTriggerProvider
         self.voiceMemoActiveProvider = voiceMemoActiveProvider
         self.dictationCaptureActiveProvider = dictationCaptureActiveProvider
@@ -88,6 +142,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         self.onNewTranscription = onNewTranscription
         self.onStartDictation = onStartDictation
         self.onToggleMeetingRecording = onToggleMeetingRecording
+        self.onOpenLiveMeetingPanel = onOpenLiveMeetingPanel
         self.onToggleVoiceMemo = onToggleVoiceMemo
         self.onCreateTransform = onCreateTransform
         self.onQuit = onQuit
@@ -104,6 +159,19 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         return item
+    }
+
+    static func meetingRecordingMenuPresentation(
+        environmentReady: Bool,
+        isMeetingRecordingActive: Bool,
+        canOpenLiveMeetingPanel: Bool
+    ) -> MeetingRecordingMenuPresentation {
+        MeetingRecordingMenuPresentation(
+            recordingTitle: isMeetingRecordingActive ? "Stop Recording" : "Start Recording",
+            recordingEnabled: environmentReady,
+            openLiveMeetingPanelHidden: !isMeetingRecordingActive,
+            openLiveMeetingPanelEnabled: environmentReady && canOpenLiveMeetingPanel
+        )
     }
 
     func setupMainMenu() {
@@ -192,19 +260,24 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         )
         captureMenu.addItem(startDictationItem)
         startDictationMenuItem = startDictationItem
+        if AppFeatures.isVoiceControlAvailable() {
+            captureMenu.addItem(makeMenuItem(title: "Voice Control…", action: #selector(openVoiceControl), key: ""))
+        }
         captureMenu.addItem(NSMenuItem.separator())
         let fileTranscriptionItem = makeMenuItem(
             title: "Transcribe File...",
             action: #selector(transcribeFileFromMenu),
-            key: "o"
+            key: ""
         )
+        applyChordShortcut(fileTranscriptionHotkeyTriggerProvider(), to: fileTranscriptionItem)
         transcribeFileMenuItems.append(fileTranscriptionItem)
         captureMenu.addItem(fileTranscriptionItem)
         let youtubeItem = makeMenuItem(
-            title: "Transcribe from YouTube...",
+            title: "Transcribe YouTube & More...",
             action: #selector(transcribeFromYouTubeMenu),
             key: ""
         )
+        applyChordShortcut(youtubeTranscriptionHotkeyTriggerProvider(), to: youtubeItem)
         transcribeYouTubeMenuItems.append(youtubeItem)
         captureMenu.addItem(youtubeItem)
         if AppFeatures.meetingRecordingEnabled {
@@ -303,18 +376,39 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    func setupMenuBar() {
+    func setMenuBarIconVisible(_ visible: Bool) {
+        switch statusItemState.setVisible(visible) {
+        case .install(let state):
+            if !installMenuBarIcon(state: state) {
+                statusItemState.markInstallationFailed()
+            }
+        case .remove:
+            removeMenuBarIcon()
+        case .none, .update:
+            break
+        }
+    }
+
+    private func installMenuBarIcon(state: BreathWaveIcon.MenuBarState) -> Bool {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
-        guard let statusItem,
-              let button = statusItem.button else { return }
+        guard
+            let statusItem,
+            let button = statusItem.button
+        else {
+            if let statusItem {
+                NSStatusBar.system.removeStatusItem(statusItem)
+            }
+            self.statusItem = nil
+            return false
+        }
 
-        button.image = BreathWaveIcon.menuBarIcon(pointSize: 18)
+        button.image = BreathWaveIcon.menuBarIcon(pointSize: 18, state: state)
 
         let dropView = MenuBarDropView(frame: button.bounds)
-        dropView.onDrop = { [weak self] url in
+        dropView.onDrop = { [weak self] urls in
             Task { @MainActor in
-                self?.handleDroppedFile(url)
+                self?.handleDroppedFiles(urls)
             }
         }
         button.addSubview(dropView)
@@ -332,8 +426,21 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         openItem.target = self
         menu.addItem(openItem)
 
+        if AppFeatures.meetingRecordingEnabled {
+            let meetingsItem = NSMenuItem(
+                title: "Go to Meetings",
+                action: #selector(showMeetings),
+                keyEquivalent: ""
+            )
+            meetingsItem.target = self
+            menu.addItem(meetingsItem)
+        }
+
         menu.addItem(NSMenuItem.separator())
 
+        if AppFeatures.isVoiceControlAvailable() {
+            menu.addItem(makeMenuItem(title: "Voice Control…", action: #selector(openVoiceControl), key: ""))
+        }
         let pasteItem = NSMenuItem(
             title: "Paste Last Dictation",
             action: #selector(pasteLastDictation),
@@ -355,6 +462,15 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         recentDictationsMenuItem = recentItem
 
         if AppFeatures.transformsEnabled {
+            let runTransformsItem = NSMenuItem(
+                title: "Transforms",
+                action: nil,
+                keyEquivalent: ""
+            )
+            runTransformsItem.submenu = NSMenu()
+            menu.addItem(runTransformsItem)
+            runTransformsMenuItem = runTransformsItem
+
             let pasteTransformItem = NSMenuItem(
                 title: "Paste Last Transform",
                 action: #selector(pasteLastTransform),
@@ -390,7 +506,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         transcribeFileMenuItems.append(transcribeFileItem)
 
         let transcribeYouTubeItem = NSMenuItem(
-            title: "Transcribe from YouTube...",
+            title: "Transcribe YouTube & More...",
             action: #selector(transcribeFromYouTubeMenu),
             keyEquivalent: ""
         )
@@ -409,6 +525,15 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
             applyChordShortcut(meetingHotkeyTriggerProvider(), to: recordMeetingItem)
             menu.addItem(recordMeetingItem)
             recordMeetingMenuItems.append(recordMeetingItem)
+
+            let openLiveMeetingPanelItem = NSMenuItem(
+                title: "Open Live Meeting Panel",
+                action: #selector(openLiveMeetingPanelFromMenu),
+                keyEquivalent: ""
+            )
+            openLiveMeetingPanelItem.target = self
+            menu.addItem(openLiveMeetingPanelItem)
+            openLiveMeetingPanelMenuItem = openLiveMeetingPanelItem
         }
 
         let recordVoiceMemoItem = NSMenuItem(
@@ -422,6 +547,23 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         recordVoiceMemoMenuItems.append(recordVoiceMemoItem)
 
         menu.addItem(NSMenuItem.separator())
+
+        let cohereLanguageItem = NSMenuItem(title: "Cohere Language", action: nil, keyEquivalent: "")
+        let cohereLanguageSubmenu = NSMenu()
+        for language in CohereTranscribeEngine.supportedLanguages {
+            let languageItem = NSMenuItem(
+                title: language.name,
+                action: #selector(selectCohereLanguage(_:)),
+                keyEquivalent: ""
+            )
+            languageItem.target = self
+            languageItem.representedObject = language.code
+            cohereLanguageSubmenu.addItem(languageItem)
+        }
+        cohereLanguageItem.submenu = cohereLanguageSubmenu
+        cohereLanguageItem.isHidden = true
+        menu.addItem(cohereLanguageItem)
+        cohereLanguageMenuItem = cohereLanguageItem
 
         let processingItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         processingItem.isEnabled = false
@@ -457,10 +599,85 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+        // The menu can activate this app before menuWillOpen. Stage the app
+        // seen on the status-button click, and fail closed if no click was seen.
+        statusItemMouseDownMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            guard let self,
+                let button = self.statusItem?.button,
+                let window = button.window,
+                event.window === window,
+                button.bounds.contains(button.convert(event.locationInWindow, from: nil))
+            else { return event }
+
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            self.stagedFrontmostApplication = frontmost.flatMap { app in
+                guard let bundleIdentifier = app.bundleIdentifier else { return nil }
+                return SelectionCaptureTarget(
+                    processIdentifier: app.processIdentifier,
+                    bundleIdentifier: bundleIdentifier,
+                    localizedName: app.localizedName
+                )
+            }
+            self.didStageFrontmostApplication = true
+            return event
+        }
+        return true
+    }
+
+    private func removeMenuBarIcon() {
+        guard let statusItem else { return }
+        if let statusItemMouseDownMonitor {
+            NSEvent.removeMonitor(statusItemMouseDownMonitor)
+            self.statusItemMouseDownMonitor = nil
+        }
+        clearStagedFrontmostApplication()
+
+        if let menu = statusItem.menu {
+            transcribeFileMenuItems.removeAll { $0.menu === menu }
+            transcribeYouTubeMenuItems.removeAll { $0.menu === menu }
+            recordMeetingMenuItems.removeAll { $0.menu === menu }
+        }
+
+        statusItem.menu = nil
+        NSStatusBar.system.removeStatusItem(statusItem)
+        self.statusItem = nil
+        pasteLastMenuItem = nil
+        recentDictationsMenuItem = nil
+        pasteLastTransformMenuItem = nil
+        recentTransformsMenuItem = nil
+        runTransformsMenuItem = nil
+        openLiveMeetingPanelMenuItem = nil
+        hotkeyMenuItem = nil
+        cohereLanguageMenuItem = nil
     }
 
     func refreshHotkeyTitle() {
         hotkeyMenuItem?.title = hotkeyMenuTitleProvider()
+    }
+
+    /// Show the Cohere-language submenu only while Cohere is the active engine,
+    /// and check the chosen language. Cohere has no auto-detect, so this is how
+    /// the user picks among its 14 languages without opening the app.
+    private func updateCohereLanguageMenu() {
+        guard let item = cohereLanguageMenuItem else { return }
+        let isCohere =
+            SpeechEnginePreference.current() == .cohere
+            || SpeechEnginePreference.finalTranscription() == .cohere
+        item.isHidden = !isCohere
+        guard isCohere, let submenu = item.submenu else { return }
+        let selected = SpeechEnginePreference.cohereDefaultLanguage() ?? "en"
+        for languageItem in submenu.items {
+            languageItem.state = (languageItem.representedObject as? String) == selected ? .on : .off
+        }
+    }
+
+    @objc private func selectCohereLanguage(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
+        SpeechEnginePreference.saveCohereDefaultLanguage(code)
+        Telemetry.send(.settingChanged(setting: .cohereLanguage))
+        updateCohereLanguageMenu()
     }
 
     func refreshMeetingHotkeyShortcut() {
@@ -486,6 +703,7 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
 
     func updateIcon(state: BreathWaveIcon.MenuBarState) {
         flowIconState = state
+        guard case .update = statusItemState.updateIcon(state) else { return }
         refreshDisplayedIcon()
     }
 
@@ -591,10 +809,12 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(url)
     }
 
+    @objc private func openVoiceControl() { onVoiceControl?() }
+
     @objc private func pasteLastDictation() {
         guard let env = environmentProvider() else { return }
         Task {
-            guard let dictation = (try? env.dictationRepo.fetchAll(limit: 1))?.first else { return }
+            guard let dictation = (try? env.dictationRepo.fetchCompleted(limit: 1))?.first else { return }
             // displayText honors the per-row "Undo AI edit" override.
             let text = dictation.displayText
             await pasteFromMenu(text: text, clipboardService: env.clipboardService)
@@ -605,7 +825,8 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         guard let env = environmentProvider(),
               let id = sender.representedObject as? UUID else { return }
         Task {
-            guard let dictation = try? env.dictationRepo.fetch(id: id) else { return }
+            guard let dictation = try? env.dictationRepo.fetch(id: id),
+                  dictation.status == .completed else { return }
             let text = dictation.displayText
             await pasteFromMenu(text: text, clipboardService: env.clipboardService)
         }
@@ -641,15 +862,16 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.message = "Choose one or more audio/video files, or a folder, to transcribe."
         panel.allowedContentTypes = AudioFileConverter.supportedExtensions.compactMap {
             UTType(filenameExtension: $0)
         }
 
-        if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
             onOpenMainWindow()
-            transcriptionViewModel.transcribeFile(url: url)
+            transcriptionViewModel.transcribeFiles(urls: panel.urls)
             SoundManager.shared.play(.fileDropped)
         }
     }
@@ -663,6 +885,10 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         onToggleMeetingRecording()
     }
 
+    @objc private func openLiveMeetingPanelFromMenu() {
+        onOpenLiveMeetingPanel()
+    }
+
     @objc private func toggleVoiceMemoFromMenu() {
         onToggleVoiceMemo()
     }
@@ -673,17 +899,22 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let environmentReady = environmentProvider() != nil
+        let meetingPresentation = Self.meetingRecordingMenuPresentation(
+            environmentReady: environmentReady,
+            isMeetingRecordingActive: meetingRecordingActiveProvider(),
+            canOpenLiveMeetingPanel: liveMeetingPanelAvailableProvider()
+        )
         newTranscriptionMenuItem?.isEnabled = environmentReady
         startDictationMenuItem?.isEnabled = environmentReady && !dictationCaptureActiveProvider()
         createTransformMenuItem?.isEnabled = environmentReady
         transcribeFileMenuItems.forEach { $0.isEnabled = environmentReady }
         transcribeYouTubeMenuItems.forEach { $0.isEnabled = environmentReady }
         recordMeetingMenuItems.forEach {
-            $0.isEnabled = environmentReady
-            $0.title = meetingRecordingActiveProvider()
-                ? "Stop Recording"
-                : "Start Recording"
+            $0.isEnabled = meetingPresentation.recordingEnabled
+            $0.title = meetingPresentation.recordingTitle
         }
+        openLiveMeetingPanelMenuItem?.isHidden = meetingPresentation.openLiveMeetingPanelHidden
+        openLiveMeetingPanelMenuItem?.isEnabled = meetingPresentation.openLiveMeetingPanelEnabled
         recordVoiceMemoMenuItems.forEach {
             $0.isEnabled = environmentReady
             $0.title = voiceMemoActiveProvider()
@@ -691,15 +922,18 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
                 : "Record Voice Memo"
         }
 
+        updateCohereLanguageMenu()
+
         guard let env = environmentProvider() else {
             pasteLastMenuItem?.isEnabled = false
             recentDictationsMenuItem?.isHidden = true
             pasteLastTransformMenuItem?.isEnabled = false
             recentTransformsMenuItem?.isHidden = true
+            runTransformsMenuItem?.isHidden = true
             return
         }
 
-        let dictations = (try? env.dictationRepo.fetchAll(limit: 5)) ?? []
+        let dictations = (try? env.dictationRepo.fetchCompleted(limit: 5)) ?? []
         pasteLastMenuItem?.isEnabled = !dictations.isEmpty
         rebuildRecentDictationsSubmenu(with: dictations)
 
@@ -707,17 +941,40 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         pasteLastTransformMenuItem?.isEnabled = !transforms.isEmpty
         pasteLastTransformMenuItem?.isHidden = transforms.isEmpty
         rebuildRecentTransformsSubmenu(with: transforms)
-
+        rebuildRunTransformsSubmenu()
     }
 
-    private func handleDroppedFile(_ url: URL) {
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem?.menu else { return }
+        let frontmost = didStageFrontmostApplication ? stagedFrontmostApplication : nil
+        clearStagedFrontmostApplication()
+        onPrepareMenuBarTransforms?(frontmost)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusItem?.menu else { return }
+        clearStagedFrontmostApplication()
+    }
+
+    private func clearStagedFrontmostApplication() {
+        stagedFrontmostApplication = nil
+        didStageFrontmostApplication = false
+    }
+
+    private func handleDroppedFiles(_ urls: [URL]) {
         onOpenMainWindow()
-        transcriptionViewModel.transcribeFile(url: url)
-        SoundManager.shared.play(.fileDropped)
+        // Route through the guarded batch entry point: it expands folders,
+        // chooses single vs. batch, and no-ops while a transcription/batch is
+        // already running (so an icon drop can't corrupt an active batch).
+        if transcriptionViewModel.transcribeFiles(urls: urls) {
+            SoundManager.shared.play(.fileDropped)
+        }
     }
 
     /// Resign menu-bar focus, wait for the target app to regain focus, then paste.
     private func pasteFromMenu(text: String, clipboardService: ClipboardServiceProtocol) async {
+        guard let lease = GUIMutationArbiter.shared.acquire(.historyPaste) else { onInteractionBusy?(); return }
+        defer { GUIMutationArbiter.shared.release(lease) }
         NSApp.deactivate()
         try? await Task.sleep(for: .milliseconds(200))
         do {
@@ -761,6 +1018,54 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
             submenu.addItem(item)
         }
         recentItem.submenu = submenu
+    }
+
+    private func rebuildRunTransformsSubmenu() {
+        guard let runItem = runTransformsMenuItem else { return }
+        let listings = menuBarTransformsProvider?() ?? []
+        runItem.isHidden = false
+
+        let submenu = NSMenu()
+        if listings.isEmpty {
+            let empty = NSMenuItem(
+                title: "No Transforms",
+                action: nil,
+                keyEquivalent: ""
+            )
+            empty.isEnabled = false
+            submenu.addItem(empty)
+        } else {
+            for listing in listings {
+                let title: String
+                if let shortcut = listing.shortcut {
+                    title = "\(listing.name)  \(shortcut.displayString)"
+                } else {
+                    title = listing.name
+                }
+                let item = NSMenuItem(
+                    title: title,
+                    action: #selector(runTransformFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = listing.id
+                submenu.addItem(item)
+            }
+        }
+        submenu.addItem(NSMenuItem.separator())
+        let manage = NSMenuItem(
+            title: "Manage Transforms…",
+            action: #selector(showTransforms),
+            keyEquivalent: ""
+        )
+        manage.target = self
+        submenu.addItem(manage)
+        runItem.submenu = submenu
+    }
+
+    @objc private func runTransformFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        onRunMenuBarTransform?(id)
     }
 
     /// Apply a chord trigger's visual shortcut to a menu item. Non-chord or

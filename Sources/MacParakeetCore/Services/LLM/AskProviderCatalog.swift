@@ -1,9 +1,10 @@
 import Foundation
 
-/// A selectable LLM provider for the live Ask surface. `context == nil` means
-/// "use the app's global default provider"; a non-nil context is a per-Ask
-/// override that does NOT touch the global config (dictation cleanup, other
-/// chat surfaces stay on the global provider).
+/// A selectable LLM provider for an Ask/chat surface (live meeting Ask or
+/// post-meeting transcript chat in the Library). `context == nil` means "use
+/// the app's global default provider"; a non-nil context is a per-conversation
+/// override that does NOT touch the global config (Transforms, summaries, and
+/// dictation cleanup stay on the global provider regardless).
 public struct AskProviderOption: Identifiable, Sendable, Equatable {
     public let id: String
     public let displayName: String
@@ -30,24 +31,36 @@ public struct AskProviderCatalog: Sendable {
     private let configStore: LLMConfigStoreProtocol
     /// Returns true if a bare binary name (e.g. "claude") resolves on PATH.
     private let cliResolver: @Sendable (String) -> Bool
+    /// Returns true if Apple On-Device AI is visible (AppFeatures) and the OS
+    /// actually has a model ready. Injectable so tests get a deterministic
+    /// answer instead of depending on the running machine's OS version /
+    /// Apple Intelligence state.
+    private let appleOnDeviceAvailable: @Sendable () -> Bool
 
     /// Cloud providers eligible for an Ask override when they have a saved key.
     private static let cloudProviders: [LLMProviderID] = [.anthropic, .openai, .gemini, .openrouter]
 
     public init(
         configStore: LLMConfigStoreProtocol,
-        cliResolver: @escaping @Sendable (String) -> Bool
+        cliResolver: @escaping @Sendable (String) -> Bool,
+        appleOnDeviceAvailable: @escaping @Sendable () -> Bool = {
+            AppFeatures.isAppleOnDeviceLLMVisible() && FoundationModelsLLMClient.isAvailable
+        }
     ) {
         self.configStore = configStore
         self.cliResolver = cliResolver
+        self.appleOnDeviceAvailable = appleOnDeviceAvailable
     }
 
     public func availableOptions() -> [AskProviderOption] {
         var options: [AskProviderOption] = []
         let globalConfig = try? configStore.loadConfig()
         let globalID = globalConfig?.id
-
-        // 1. Global default — always present, no override context.
+        // 1. Global default — always present, no override context, and always
+        // what an Ask/chat surface uses until the user picks something else.
+        // Apple On-Device is offered below as a choice, never chosen for them:
+        // its ~4K-token window can't hold a long transcript, so it must not be
+        // the surface's silent default.
         let defaultName = globalConfig.map { Self.displayName(for: $0.id) } ?? "Default"
         options.append(AskProviderOption(
             id: "default",
@@ -82,6 +95,20 @@ public struct AskProviderCatalog: Sendable {
                 id: "cli_\(template.rawValue)",
                 displayName: template.displayName,
                 context: context,
+                isDefault: false
+            ))
+        }
+
+        // 4. Apple on-device (Foundation Models) — only offered when the
+        // feature is visible (AppFeatures) and the OS actually has a model
+        // ready (SystemLanguageModel), so the option never appears somewhere
+        // it would just fail. Skipped when it already *is* the global default,
+        // which would otherwise list it twice.
+        if globalID != .appleOnDevice, appleOnDeviceAvailable() {
+            options.append(AskProviderOption(
+                id: LLMProviderID.appleOnDevice.rawValue,
+                displayName: LLMProviderID.appleOnDevice.displayName,
+                context: LLMExecutionContext(providerConfig: .appleOnDevice()),
                 isDefault: false
             ))
         }

@@ -5,7 +5,7 @@ final class TextRefinementServiceTests: XCTestCase {
     func testCleanModeReturnsDeterministicText() async {
         let service = TextRefinementService()
         let result = await service.refine(
-            rawText: "um hello world",
+            rawText: "uh hello world",
             mode: .clean,
             customWords: [],
             snippets: []
@@ -89,5 +89,62 @@ final class TextRefinementServiceTests: XCTestCase {
         )
         XCTAssertEqual(result.text, "Hello")
         XCTAssertEqual(result.postPasteAction, .returnKey)
+    }
+
+    func testDeterministicModeHonorsInlineInsertionStyle() async {
+        let service = TextRefinementService()
+        let result = await service.refine(
+            rawText: "Hello world.",
+            mode: .clean,
+            customWords: [],
+            snippets: [],
+            insertionStyle: .inline
+        )
+        XCTAssertEqual(result.text, "hello world")
+        XCTAssertEqual(result.path, .deterministic)
+    }
+
+    func testCleanModeConvertsSpokenPunctuationIncludingTrailingPeriod() async {
+        let service = TextRefinementService()
+        let result = await service.refine(
+            rawText: "are you coming question mark.",
+            mode: .clean,
+            customWords: [],
+            snippets: []
+        )
+        XCTAssertEqual(result.text, "Are you coming?")
+        XCTAssertEqual(result.path, .deterministic)
+    }
+
+    func testRawModeDoesNotConvertSpokenPunctuation() async {
+        let service = TextRefinementService()
+        let result = await service.refine(
+            rawText: "are you coming question mark",
+            mode: .raw,
+            customWords: [],
+            snippets: []
+        )
+        XCTAssertNil(result.text)
+        XCTAssertEqual(result.path, .raw)
+    }
+
+    func testCleanModeStripsUmByDefaultAndPreservesWhenDisabled() async {
+        let service = TextRefinementService()
+        let stripped = await service.refine(
+            rawText: "I um think we should ship it",
+            mode: .clean,
+            customWords: [],
+            snippets: []
+        )
+        XCTAssertEqual(stripped.text, "I think we should ship it")
+
+        let preserved = await service.refine(
+            rawText: "um, dois, três",
+            mode: .clean,
+            customWords: [],
+            snippets: [],
+            removeUmFiller: false
+        )
+        XCTAssertEqual(preserved.text, "Um, dois, três")
     }
 }

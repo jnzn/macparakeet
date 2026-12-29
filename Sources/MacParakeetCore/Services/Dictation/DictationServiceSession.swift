@@ -23,10 +23,27 @@ public final class DictationServiceSession {
         get async { await service.audioLevel }
     }
 
-    public func recordingSnapshot() async -> (state: DictationState, audioLevel: Float) {
+    public var liveTranscript: String {
+        get async { await service.liveTranscript }
+    }
+
+    public func recordingSnapshot() async -> (
+        state: DictationState,
+        audioLevel: Float,
+        liveTranscript: String
+    ) {
         async let state = service.state
         async let audioLevel = service.audioLevel
-        return await (state: state, audioLevel: audioLevel)
+        async let liveTranscript = service.liveTranscript
+        return await (
+            state: state,
+            audioLevel: audioLevel,
+            liveTranscript: liveTranscript
+        )
+    }
+
+    public func cleanupTextLive(_ text: String) async -> String? {
+        await service.cleanupTextLive(text)
     }
 
     public func reserveNextSessionID() -> Int {
@@ -36,10 +53,15 @@ public final class DictationServiceSession {
 
     public func startRecording(
         sessionID: Int,
-        context: DictationTelemetryContext
+        context: DictationTelemetryContext,
+        aiFormatterEnabled: Bool? = nil
     ) async throws {
         try Task.checkCancellation()
-        try await service.startRecording(context: context, sessionID: sessionID)
+        try await service.startRecording(
+            context: context,
+            sessionID: sessionID,
+            aiFormatterEnabled: aiFormatterEnabled
+        )
     }
 
     public func stopRecording(sessionID: Int) async throws -> DictationResult {
@@ -53,11 +75,26 @@ public final class DictationServiceSession {
         await service.updateTelemetryAppCategory(appCategory, sessionID: sessionID)
     }
 
+    public func updateAIFormatterAppContext(
+        _ context: AppPromptContext?,
+        phase: AIFormatterAppContextPhase,
+        sessionID: Int
+    ) async {
+        await service.updateAIFormatterAppContext(context, phase: phase, sessionID: sessionID)
+    }
+
     public func cancelRecording(
         reason: TelemetryDictationCancelReason?,
         sessionID: Int
     ) async {
         await service.cancelRecording(reason: reason, sessionID: sessionID)
+    }
+
+    /// Discard the instant-dictation pre-roll from the named session's capture
+    /// because system media was confirmed playing at press time (issue #474).
+    /// Best-effort: stale session IDs and non-recording states are ignored.
+    public func discardPreRollForActiveCapture(sessionID: Int) async {
+        await service.discardPreRollForActiveCapture(sessionID: sessionID)
     }
 
     public func confirmCancel(sessionID: Int) async {
@@ -69,12 +106,5 @@ public final class DictationServiceSession {
     /// rather than the current reserved session ID.
     public func undoCancel() async throws -> DictationResult {
         try await service.undoCancel()
-    }
-
-    /// Run a live LLM cleanup pass on `text`. Returns the cleaned string, or nil
-    /// when the formatter is unavailable, suppressed, or the LLM call fails.
-    /// Fork-only: used by the streaming overlay bubble debounce.
-    public func cleanupTextLive(_ text: String) async -> String? {
-        await service.cleanupTextLive(text)
     }
 }

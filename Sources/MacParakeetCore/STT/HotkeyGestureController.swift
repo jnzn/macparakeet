@@ -45,6 +45,22 @@ public final class HotkeyGestureController {
     private let stateMachine: FnKeyStateMachine
     private var holdOnlyState: HoldOnlyState = .idle
     private var singleTapState: SingleTapState = .idle
+
+    /// True while a trigger press is still being evaluated (pressed once, not yet
+    /// resolved into a tap, hold, or double-tap) — i.e. a recording start may be
+    /// armed but has not fired. Used to avoid dropping that pending start when a
+    /// CGEvent-tap recovery happens mid-gesture while the trigger is still held.
+    public var hasPendingTriggerPress: Bool {
+        switch mode {
+        case .holdOnly:
+            return holdOnlyState == .pressed
+        case .doubleTapAndHold, .doubleTapOnly:
+            return stateMachine.state == .waitingForSecondTap
+        case .singleTapToggle:
+            return false
+        }
+    }
+
     private var suppressedUntilReset = false
 
     public init(
@@ -240,6 +256,19 @@ public final class HotkeyGestureController {
         var results: [Output] = [.cancelStartupDebounce, .cancelHoldWindow]
         results.append(contentsOf: outputs(for: action))
         return results
+    }
+
+    /// Escape seen by a controller that does not own the current take. Clears a
+    /// pending first press and leaves live-take and cancel-window state alone.
+    public func escapePressedWithoutOwnership() -> [Output] {
+        guard !suppressedUntilReset, hasPendingTriggerPress else { return [] }
+
+        if mode == .holdOnly {
+            holdOnlyState = .idle
+        } else {
+            stateMachine.reset()
+        }
+        return [.cancelStartupDebounce, .cancelHoldWindow]
     }
 
     public func startupDebounceElapsed() -> [Output] {

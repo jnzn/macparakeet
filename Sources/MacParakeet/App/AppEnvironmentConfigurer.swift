@@ -2,6 +2,14 @@ import Foundation
 import MacParakeetCore
 import MacParakeetViewModels
 
+private enum MeetingFinalizationRetryBridgeError: LocalizedError {
+    case coordinatorUnavailable
+
+    var errorDescription: String? {
+        "Meeting retry is not available right now."
+    }
+}
+
 @MainActor
 final class AppEnvironmentConfigurer {
     private final class CoordinatorRefs {
@@ -16,7 +24,8 @@ final class AppEnvironmentConfigurer {
         let voiceMemoFlowCoordinator: VoiceMemoFlowCoordinator
         let hotkeyCoordinator: AppHotkeyCoordinator
         let meetingAutoStartCoordinator: MeetingAutoStartCoordinator?
-        let aiAssistantFlowCoordinator: AIAssistantFlowCoordinator
+        let meetingAutoStopCoordinator: MeetingAutoStopCoordinator?
+        let meetingActivityDetectionCoordinator: MeetingActivityDetectionCoordinator?
     }
 
     struct Callbacks {
@@ -31,11 +40,13 @@ final class AppEnvironmentConfigurer {
         let onHotkeyConflict: (HotkeyTrigger, [HotkeyTrigger]) -> Void
         let onRecoverPendingMeetingRecordings: () -> Void
         let isHotkeyRecordingActive: () -> Bool
-        /// True while the onboarding window is showing. Used to gate the real
-        /// dictation flow so a hotkey press during onboarding (e.g. the "Learn
-        /// the Hotkey" rehearsal, or a returning user whose taps are armed)
-        /// can never start a real, model-less dictation.
-        let isOnboardingVisible: () -> Bool
+        /// True while the onboarding window is showing and its practice box is
+        /// not listening. Gates the real dictation flow so a hotkey press
+        /// during onboarding (the Try It key rehearsal, or a returning user
+        /// whose taps are armed) can never start a model-less dictation, while
+        /// the practice box can still run a real one.
+        let isOnboardingBlockingDictation: () -> Bool
+        let isActivityRecordingSuppressed: @MainActor () -> Bool
         /// Number of meetings transcribing in the background changed — drives
         /// the menu-bar "N processing" row and the processing icon state.
         let onMeetingProcessingCountChanged: (Int) -> Void
@@ -48,6 +59,7 @@ final class AppEnvironmentConfigurer {
     private let textSnippetsViewModel: TextSnippetsViewModel
     private let vocabularyBackupViewModel: VocabularyBackupViewModel
     private let libraryViewModel: TranscriptionLibraryViewModel
+    private let askWorkspaceViewModel: AskWorkspaceViewModel
     private let meetingsWorkspaceViewModel: MeetingsWorkspaceViewModel
     private let llmSettingsViewModel: LLMSettingsViewModel
     private let chatViewModel: TranscriptChatViewModel
@@ -57,6 +69,7 @@ final class AppEnvironmentConfigurer {
     private let mainWindowState: MainWindowState
     private let meetingPillViewModel: MeetingRecordingPillViewModel
     private weak var liveMeetingCoordinator: MeetingRecordingFlowCoordinator?
+    private var dictationHistoryDidChangeObserver: NSObjectProtocol?
 
     init(
         transcriptionViewModel: TranscriptionViewModel,
@@ -66,6 +79,7 @@ final class AppEnvironmentConfigurer {
         textSnippetsViewModel: TextSnippetsViewModel,
         vocabularyBackupViewModel: VocabularyBackupViewModel,
         libraryViewModel: TranscriptionLibraryViewModel,
+        askWorkspaceViewModel: AskWorkspaceViewModel,
         meetingsWorkspaceViewModel: MeetingsWorkspaceViewModel,
         llmSettingsViewModel: LLMSettingsViewModel,
         chatViewModel: TranscriptChatViewModel,
@@ -82,6 +96,7 @@ final class AppEnvironmentConfigurer {
         self.textSnippetsViewModel = textSnippetsViewModel
         self.vocabularyBackupViewModel = vocabularyBackupViewModel
         self.libraryViewModel = libraryViewModel
+        self.askWorkspaceViewModel = askWorkspaceViewModel
         self.meetingsWorkspaceViewModel = meetingsWorkspaceViewModel
         self.llmSettingsViewModel = llmSettingsViewModel
         self.chatViewModel = chatViewModel
@@ -103,24 +118,59 @@ final class AppEnvironmentConfigurer {
             await env.entitlementsService.refreshValidationIfNeeded()
         }
 
-        let hasLLMConfig = (try? env.llmConfigStore.loadConfig()) != nil
+        // Apple Intelligence is cleanup-only; retire routes saved before that
+        // rule. A failure leaves the routes as they were until the next launch.
+        try? env.llmConfigStore.clearRoutesProvidersCannotServe()
+        let hasLLMConfig = (try? env.llmConfigStore.loadRouteMetadata(for: .analysis)) != nil
 
         transcriptionViewModel.configure(
             transcriptionService: env.transcriptionService,
             transcriptionRepo: env.transcriptionRepo,
             llmService: hasLLMConfig ? env.llmService : nil,
             promptResultRepo: env.promptResultRepo,
-            promptResultsViewModel: promptResultsViewModel
+            promptResultsViewModel: promptResultsViewModel,
+            speakerAttributionReader: env.speakerAttributionReader,
+            speakerCorrectionService: env.speakerCorrectionService,
+            // Same gate as the scoring path: with the feature unavailable the
+            // view model holds no voiceprint service and offers nothing.
+            speakerVoiceprints: AppFeatures.isVoiceProfilesAvailable()
+                ? env.speakerVoiceprintService : nil
         )
-        historyViewModel.configure(dictationRepo: env.dictationRepo)
+        let dictationService = env.dictationService
+        historyViewModel.configure(
+            dictationRepo: env.dictationRepo,
+            retryFailedDictation: { id in
+                try await dictationService.retryFailedDictation(id: id)
+            }
+        )
         libraryViewModel.configure(
             transcriptionRepo: env.transcriptionRepo,
+            meetingTypeRepository: env.meetingTypeRepo,
+            meetingLabelRepository: env.meetingLabelRepo,
+            meetingClassificationService: env.meetingClassificationService,
+            speakerAttributionReader: env.speakerAttributionReader,
             llmService: hasLLMConfig ? env.llmService : nil
         )
+        if let askWorkspaceService = env.askWorkspaceService {
+            askWorkspaceViewModel.configure(service: askWorkspaceService)
+        }
         meetingsWorkspaceViewModel.configure(
             transcriptionRepo: env.transcriptionRepo,
-            quickPromptRepo: env.quickPromptRepo
+            quickPromptRepo: env.quickPromptRepo,
+            promptRepo: env.promptRepo,
+            promptVersionRepository: env.promptVersionRepo,
+            promptCollectionRepository: env.promptCollectionRepo,
+            promptEditingService: env.promptEditingService,
+            meetingTypeRepository: env.meetingTypeRepo,
+            meetingLabelRepository: env.meetingLabelRepo,
+            meetingClassificationService: env.meetingClassificationService,
+            promptMeetingPolicyRepository: env.promptMeetingPolicyRepo,
+            promptLabelPolicyRepository: env.promptLabelPolicyRepo
         )
+        transcriptionViewModel.onMeetingRenamed = { [weak self] rename in
+            self?.libraryViewModel.applyMeetingRename(rename)
+            self?.meetingsWorkspaceViewModel.recentMeetingsViewModel.applyMeetingRename(rename)
+        }
         settingsViewModel.configure(
             permissionService: env.permissionService,
             dictationRepo: env.dictationRepo,
@@ -129,8 +179,6 @@ final class AppEnvironmentConfigurer {
             entitlementsService: env.entitlementsService,
             launchAtLoginService: env.launchAtLoginService,
             checkoutURL: env.checkoutURL,
-            customWordRepo: env.customWordRepo,
-            snippetRepo: env.snippetRepo,
             sttClient: env.sttScheduler,
             speechEngineSwitcher: env.sttScheduler,
             speechEngineSwitchAvailabilityProvider: env.sttScheduler,
@@ -138,6 +186,21 @@ final class AppEnvironmentConfigurer {
             sharedMicStream: env.sharedMicStream
         )
         settingsViewModel.onRecoverPendingMeetingRecordings = callbacks.onRecoverPendingMeetingRecordings
+        // Weakly capture the long-lived shared pill VM (not this configurer) so
+        // clear-meeting-audio can tell when a session is mid-flight.
+        let meetingPill = meetingPillViewModel
+        settingsViewModel.meetingRecordingActiveProvider = { [weak meetingPill] in
+            // A session is live (its folder is in use) for any non-terminal
+            // pill state: starting, capturing, paused, finalizing the writer, or
+            // transcribing the source audio. Only idle/completed/error are safe
+            // to clear. Keeps clear-all from deleting an in-progress meeting.
+            switch meetingPill?.state {
+            case .starting, .recording, .paused, .completing, .transcribing:
+                return true
+            case .idle, .completed, .error, nil:
+                return false
+            }
+        }
         customWordsViewModel.configure(repo: env.customWordRepo)
         textSnippetsViewModel.configure(repo: env.snippetRepo)
         let vocabularyBackupService = VocabularyImportExportService(
@@ -148,22 +211,43 @@ final class AppEnvironmentConfigurer {
         vocabularyBackupViewModel.configure(service: vocabularyBackupService) { [weak self] in
             self?.customWordsViewModel.loadWords()
             self?.textSnippetsViewModel.loadSnippets()
-            self?.settingsViewModel.refreshStats()
         }
-        promptsViewModel.configure(repo: env.promptRepo)
+        promptsViewModel.configure(
+            repo: env.promptRepo,
+            versionRepo: env.promptVersionRepo,
+            collectionRepo: env.promptCollectionRepo,
+            editingService: env.promptEditingService,
+            labelRepository: env.meetingLabelRepo,
+            labelPolicyRepository: env.promptLabelPolicyRepo,
+            configStore: env.llmConfigStore,
+            llmClient: env.llmClient
+        )
+        promptsViewModel.onTransformsChanged = {
+            NotificationCenter.default.post(name: .transformsBindingsChanged, object: nil)
+        }
         transformsViewModel.configure(
             repo: env.promptRepo,
             historyRepo: env.transformHistoryRepo,
             clipboardService: env.clipboardService,
-            hasLLMProvider: hasLLMConfig
+            hasLLMProvider: (try? env.llmConfigStore.loadRouteMetadata(for: .transform)) != nil
         )
         llmSettingsViewModel.configure(
             configStore: env.llmConfigStore,
-            llmClient: env.llmClient
+            llmClient: env.llmClient,
+            aiFormatterProfileRepo: AppFeatures.aiFormatterProfilesEnabled ? env.aiFormatterProfileRepo : nil
         )
 
         settingsViewModel.onDictationStateChanged = { [weak self] in
             self?.historyViewModel.loadDictations()
+        }
+        dictationHistoryDidChangeObserver = NotificationCenter.default.addObserver(
+            forName: .macParakeetDictationHistoryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.historyViewModel.loadDictations()
+            }
         }
         settingsViewModel.onTransformHistoryChanged = { [weak self] in
             Task {
@@ -188,13 +272,19 @@ final class AppEnvironmentConfigurer {
             llmService: hasLLMConfig ? env.llmService : nil,
             promptRepo: env.promptRepo,
             promptResultRepo: env.promptResultRepo,
+            promptMeetingPolicyRepository: env.promptMeetingPolicyRepo,
+            promptLabelPolicyRepository: env.promptLabelPolicyRepo,
+            transcriptionLabelRepository: env.transcriptionMeetingLabelRepo,
             // Without this, `fetchUserNotes` short-circuits to `nil`, which
             // would silently render `{{userNotes}}` as an empty string in any
             // user-defined prompt that references it, and feed `nil` userNotes
             // into the chat path that ADR-020's 2026-05-02 amendment relies on.
             transcriptionRepo: env.transcriptionRepo,
+            meetingArtifactStore: env.meetingArtifactStore,
+            speakerAttributionReader: env.speakerAttributionReader,
             configStore: env.llmConfigStore,
-            llmClient: env.llmClient
+            llmClient: env.llmClient,
+            cardGenerator: hasLLMConfig ? env.cardGenerationService : nil
         )
 
         chatViewModel.onConversationsChanged = { [weak self] transcriptionID, hasConversations in
@@ -221,13 +311,6 @@ final class AppEnvironmentConfigurer {
             self?.transcriptionViewModel.handleGenerationCompleted(generationID, promptResultID: promptResultID)
         }
 
-        promptResultsViewModel.onGenerationFailed = { [weak self] generationID, replacingPromptResultID in
-            self?.transcriptionViewModel.handleGenerationFailed(
-                generationID,
-                replacingPromptResultID: replacingPromptResultID
-            )
-        }
-
         promptResultsViewModel.onDeletedPromptResult = { [weak self] promptResultID in
             self?.transcriptionViewModel.handlePromptResultDeleted(promptResultID)
         }
@@ -235,7 +318,8 @@ final class AppEnvironmentConfigurer {
         promptResultsViewModel.shouldMarkPromptResultUnread = { [weak self] promptResultID in
             guard let self else { return true }
             if case .result(let id) = self.transcriptionViewModel.selectedTab,
-               id == promptResultID {
+                id == promptResultID
+            {
                 return false
             }
             return true
@@ -243,6 +327,14 @@ final class AppEnvironmentConfigurer {
 
         transcriptionViewModel.onTranscribingChanged = { _ in
             callbacks.onMenuBarIconUpdate()
+        }
+
+        transcriptionViewModel.onTranscriptionCompleted = { content in
+            // Invoked synchronously from the ViewModel's @MainActor completion
+            // funnel, so the chime/banner fire immediately (no run-loop hop).
+            MainActor.assumeIsolated {
+                TranscriptionCompletionPresenter.present(content)
+            }
         }
 
         let coordinatorRefs = CoordinatorRefs()
@@ -256,6 +348,7 @@ final class AppEnvironmentConfigurer {
 
         let dictationCoordinator = DictationFlowCoordinator(
             dictationService: env.dictationService,
+            mutationArbiter: .shared,
             clipboardService: env.clipboardService,
             entitlementsService: env.entitlementsService,
             dictationRepo: env.dictationRepo,
@@ -263,24 +356,35 @@ final class AppEnvironmentConfigurer {
             sttRuntime: env.sttRuntime,
             runtimePreferences: env.runtimePreferences,
             permissionService: env.permissionService,
+            focusedAppContextService: env.focusedAppContextService,
             mediaPauseCoordinator: mediaPauseCoordinator,
             shouldSuppressIdlePill: {
                 coordinatorRefs.meeting?.isMeetingRecordingActive == true
                     || coordinatorRefs.voiceMemo?.isVoiceMemoActive == true
             },
             // Gate every dictation start (hotkey *and* idle-pill click) while
-            // onboarding is up: the model isn't downloaded until a later step,
-            // and the "Learn the Hotkey" step runs its own no-STT rehearsal.
-            isStartSuppressed: { callbacks.isOnboardingVisible() },
+            // onboarding is up, except for the practice box once the model is
+            // ready and the user has clicked it.
+            isStartSuppressed: { callbacks.isOnboardingBlockingDictation() },
             onMenuBarIconUpdate: { _ in callbacks.onMenuBarIconUpdate() },
             onHistoryReload: { [weak self] in self?.historyViewModel.loadDictations() },
             onPresentEntitlementsAlert: callbacks.onPresentEntitlementsAlert
         )
         coordinatorRefs.dictation = dictationCoordinator
 
+        var meetingAutoStopCoordinator: MeetingAutoStopCoordinator?
+        var meetingActivityDetectionCoordinator: MeetingActivityDetectionCoordinator?
+        var calendarCoordinator: MeetingAutoStartCoordinator?
+        var isMeetingAutoStopObservingRecording = false
+        let endMeetingAutoStopObservation = {
+            guard isMeetingAutoStopObservingRecording else { return }
+            isMeetingAutoStopObservingRecording = false
+            meetingAutoStopCoordinator?.recordingDidEnd()
+        }
+
         let meetingBackgroundProcessor = MeetingBackgroundProcessor(
             transcriptionService: env.transcriptionService,
-            meetingRecordingService: env.meetingRecordingService,
+            meetingRecordingSettlement: env.meetingRecordingSettlement,
             transcriptionRepo: env.transcriptionRepo,
             conversationRepo: env.chatConversationRepo,
             llmService: hasLLMConfig ? env.llmService : nil,
@@ -288,10 +392,6 @@ final class AppEnvironmentConfigurer {
                 guard let self else { return }
                 self.transcriptionViewModel.presentCompletedTranscription(transcription, autoSave: true)
                 self.libraryViewModel.loadTranscriptions()
-                // Upstream's dedicated Meetings workspace (#378) keeps its own
-                // recent-meetings list; refresh it so a backgrounded meeting
-                // appears there too when its transcription completes.
-                self.meetingsWorkspaceViewModel.refreshRecentMeetings()
                 // A backgrounded meeting can finish while the user is recording
                 // (or doing) something else. Don't yank focus to it — it just
                 // appears in the Library. Only navigate when nothing is active.
@@ -315,15 +415,68 @@ final class AppEnvironmentConfigurer {
             quickPromptRepo: env.quickPromptRepo,
             configStore: env.llmConfigStore,
             sttManager: env.sttScheduler,
+            speechEngineSelectionProvider: { SpeechEngineSelection.liveSpeech() },
             meetingAudioSourceModeProvider: { env.runtimePreferences.meetingAudioSourceMode },
+            startMeetingsMutedProvider: { env.runtimePreferences.startMeetingsMuted },
+            meetingTypeIDProvider: { [weak meetingsWorkspaceViewModel] in
+                meetingsWorkspaceViewModel?.recordingMeetingTypeID
+            },
+            meetingTypesProvider: { [weak meetingsWorkspaceViewModel] in
+                meetingsWorkspaceViewModel?.meetingClassificationViewModel.meetingTypes ?? []
+            },
+            meetingTypeIDSetter: { [weak meetingsWorkspaceViewModel] meetingTypeID in
+                meetingsWorkspaceViewModel?.recordingMeetingTypeID = meetingTypeID
+            },
+            shouldShowFloatingMeetingPill: { env.runtimePreferences.shouldShowMeetingRecordingPill },
+            probableCalendarSnapshotProvider: {
+                calendarCoordinator?.probableSnapshotForManualStart()
+            },
             llmService: hasLLMConfig ? env.llmService : nil,
             backgroundProcessor: meetingBackgroundProcessor,
             pillViewModel: meetingPillViewModel,
+            meetingRecordingSettlement: env.meetingRecordingSettlement,
+            finalizationOwnershipClaimer: env.meetingRecordingLockFileStore,
             onMenuBarIconUpdate: { _ in callbacks.onMenuBarIconUpdate() },
+            onTranscriptionReady: { [weak self] transcription in
+                self?.handleMeetingTranscriptReady(
+                    transcription,
+                    preferences: env.runtimePreferences,
+                    canPresent: true,
+                    openMainWindow: callbacks.onOpenMainWindow
+                )
+            },
+            onQueuedTranscriptionReady: { [weak self] transcription, canPresent in
+                guard let self else { return }
+                let wasDetailRetry = self.transcriptionViewModel.finishMeetingFinalizationRetry(id: transcription.id)
+                self.handleMeetingTranscriptReady(
+                    transcription,
+                    preferences: env.runtimePreferences,
+                    canPresent: canPresent && !wasDetailRetry,
+                    openMainWindow: callbacks.onOpenMainWindow
+                )
+            },
+            onQueuedTranscriptionFailed: { [weak self] transcriptionID, content in
+                guard let self else { return }
+                self.transcriptionViewModel.finishMeetingFinalizationRetry(id: transcriptionID)
+                self.transcriptionViewModel.refreshCurrentTranscriptionIfMatching(
+                    id: transcriptionID
+                )
+                self.libraryViewModel.loadTranscriptions()
+                self.meetingsWorkspaceViewModel.refreshRecentMeetings()
+                TranscriptionCompletionPresenter.presentNotification(content)
+            },
             onRecordingBegan: {
                 coordinatorRefs.dictation?.hideIdlePill()
+                isMeetingAutoStopObservingRecording = true
+                meetingAutoStopCoordinator?.recordingDidStart()
+                meetingActivityDetectionCoordinator?.recordingDidBegin()
+            },
+            onRecordingStopping: {
+                endMeetingAutoStopObservation()
             },
             onFlowReturnedToIdle: {
+                endMeetingAutoStopObservation()
+                meetingActivityDetectionCoordinator?.recordingFlowDidReturnToIdle()
                 callbacks.onMenuBarIconUpdate()
                 guard coordinatorRefs.dictation?.isDictationActive != true else { return }
                 coordinatorRefs.dictation?.showIdlePill()
@@ -331,6 +484,36 @@ final class AppEnvironmentConfigurer {
         )
         coordinatorRefs.meeting = meetingCoordinator
         liveMeetingCoordinator = meetingCoordinator
+        let retryMeetingFinalization: (Transcription) async throws -> Void = {
+            [weak meetingCoordinator] transcription in
+            guard let meetingCoordinator else {
+                throw MeetingFinalizationRetryBridgeError.coordinatorUnavailable
+            }
+            try await meetingCoordinator.retryMeetingFinalization(transcription)
+        }
+        libraryViewModel.onRetryMeetingTranscription = retryMeetingFinalization
+        meetingsWorkspaceViewModel.recentMeetingsViewModel.onRetryMeetingTranscription = retryMeetingFinalization
+        transcriptionViewModel.onRetryMeetingFinalization = retryMeetingFinalization
+
+        Task { [weak self] in
+            do {
+                let protectedIDs = meetingCoordinator.queuedMeetingTranscriptionIDs
+                let reconciled = try await MeetingFinalizationReconciler.reconcileStaleProcessingRows(
+                    repository: env.transcriptionRepo,
+                    excludingTranscriptionIDs: protectedIDs,
+                    ownershipCoordinator: env.meetingRecordingLockFileStore,
+                    splitOperationCoordinator: MeetingSplitOperationLeaseReconciliationCoordinator(
+                        splitRepo: env.meetingSplitRepo
+                    )
+                )
+                guard !reconciled.isEmpty, let self else { return }
+                self.libraryViewModel.loadTranscriptions()
+                self.meetingsWorkspaceViewModel.refreshRecentMeetings()
+            } catch {
+                // Best-effort startup hygiene. The row remains visible on the
+                // next successful Library refresh if reconciliation fails.
+            }
+        }
 
         let voiceMemoCoordinator = VoiceMemoFlowCoordinator(
             meetingRecordingService: env.meetingRecordingService,
@@ -357,11 +540,21 @@ final class AppEnvironmentConfigurer {
 
         let hotkeyCoordinator = AppHotkeyCoordinator(
             settingsViewModel: settingsViewModel,
-            onStartDictation: { mode in
-                coordinatorRefs.dictation?.startDictation(mode: mode, trigger: .hotkey)
+            onStartDictation: { mode, aiFormatterEnabled in
+                coordinatorRefs.dictation?.startDictation(
+                    mode: mode,
+                    trigger: .hotkey,
+                    aiFormatterEnabled: aiFormatterEnabled
+                ) ?? false
             },
             onStopDictation: {
                 coordinatorRefs.dictation?.stopDictation()
+            },
+            onStopDictationPending: {
+                coordinatorRefs.dictation?.showStopPending()
+            },
+            onStopDictationPendingCancelled: {
+                coordinatorRefs.dictation?.cancelStopPending()
             },
             onCancelDictation: {
                 coordinatorRefs.dictation?.cancelDictation(reason: .escape)
@@ -392,6 +585,13 @@ final class AppEnvironmentConfigurer {
             }
         )
 
+        dictationCoordinator.onSyncHotkeyRecordingMode = { [weak hotkeyCoordinator] mode in
+            hotkeyCoordinator?.syncDictationHotkeyRecordingMode(mode)
+        }
+        dictationCoordinator.onHotkeyRecordingEnded = { [weak hotkeyCoordinator] in
+            hotkeyCoordinator?.clearActiveDictationHotkey()
+        }
+
         if callbacks.isHotkeyRecordingActive() {
             hotkeyCoordinator.suspend()
         }
@@ -404,7 +604,6 @@ final class AppEnvironmentConfigurer {
         // unconditionally; we still gate creation on the meeting-recording
         // feature flag because calendar integration only makes sense when
         // the user can actually record meetings.
-        let calendarCoordinator: MeetingAutoStartCoordinator?
         if AppFeatures.meetingRecordingEnabled {
             let coordinator = MeetingAutoStartCoordinator(
                 calendarService: CalendarService.shared,
@@ -412,8 +611,8 @@ final class AppEnvironmentConfigurer {
                 isRecordingActive: { [weak meetingCoordinator] in
                     meetingCoordinator?.isMeetingRecordingActive ?? false
                 },
-                onAutoStartConfirmed: { [weak meetingCoordinator] title in
-                    meetingCoordinator?.startFromCalendar(title: title)
+                onAutoStartConfirmed: { [weak meetingCoordinator] snapshot in
+                    meetingCoordinator?.startFromCalendar(calendarEventSnapshot: snapshot)
                 }
             )
             coordinator.start()
@@ -422,33 +621,47 @@ final class AppEnvironmentConfigurer {
             calendarCoordinator = nil
         }
 
-        // AI Assistant flow coordinator (PDX feature). Constructed after the
-        // hotkey coordinator so it can share the dictation service; wired via
-        // a dedicated GlobalShortcutManager that uses the config's hotkey
-        // trigger (default Option+A). The coordinator is retained in Runtime
-        // so AppDelegate can call dismissAny() on app termination.
-        let aiAssistantCoordinator = AIAssistantFlowCoordinator(
-            service: env.aiAssistantService,
-            accessibilityService: env.accessibilityService,
-            clipboardService: env.clipboardService,
-            configStore: env.aiAssistantConfigStore,
-            dictationService: env.dictationService
-        )
-        let aiConfig = env.aiAssistantConfigStore.load()
-        let aiTrigger = aiConfig?.effectiveHotkeyTrigger
-            ?? AIAssistantConfig.defaultHotkeyTrigger
-        if !aiTrigger.isDisabled {
-            let aiManager = GlobalShortcutManager(trigger: aiTrigger)
-            // Tap-to-toggle: every press fires onTrigger → handleHotkeyPress,
-            // which starts listening when idle and stops+submits when already
-            // listening. onDoubleTap is intentionally NOT wired — setting it
-            // would make GlobalShortcutManager suppress onTrigger for a fast
-            // second press (treating it as a double-tap), which would swallow
-            // the "tap again to stop" gesture.
-            aiManager.onTrigger = {
-                Task { @MainActor in aiAssistantCoordinator.handleHotkeyPress() }
-            }
-            _ = aiManager.start()
+        if AppFeatures.meetingRecordingEnabled, AppFeatures.meetingAutoStopEnabled {
+            let coordinator = MeetingAutoStopCoordinator(
+                settingsViewModel: settingsViewModel,
+                isRecordingActive: { [weak meetingCoordinator] in
+                    meetingCoordinator?.isCapturingMeetingAudioForAutoStop ?? false
+                },
+                isPaused: {
+                    await env.meetingRecordingService.isPaused
+                },
+                audioLevelsProvider: {
+                    let micLevel = await env.meetingRecordingService.micLevel
+                    let systemLevel = await env.meetingRecordingService.systemLevel
+                    return MeetingAudioLevels(microphone: micLevel, system: systemLevel)
+                },
+                onAutoStopConfirmed: { [weak meetingCoordinator] _ in
+                    meetingCoordinator?.stopRecording(operationTrigger: .autoStop) ?? false
+                }
+            )
+            coordinator.start()
+            meetingAutoStopCoordinator = coordinator
+        }
+
+        if AppFeatures.meetingRecordingEnabled, AppFeatures.meetingActivityDetectionEnabled {
+            let coordinator = MeetingActivityDetectionCoordinator(
+                settingsViewModel: settingsViewModel,
+                isRecordingActive: { [weak meetingCoordinator] in
+                    meetingCoordinator?.isCapturingMeetingAudioForAutoStop == true
+                },
+                isMeetingFlowBusy: { [weak meetingCoordinator] in
+                    meetingCoordinator?.canStartMeetingRecording == false
+                },
+                isDictationActive: { [weak dictationCoordinator] in
+                    dictationCoordinator?.isBusyForMeetingRecording == true
+                },
+                isStartSuppressed: callbacks.isActivityRecordingSuppressed,
+                onRecordingConfirmed: { [weak meetingCoordinator] in
+                    meetingCoordinator?.startRecording(trigger: .activityDetection, presentLivePanelWhenReady: true)
+                }
+            )
+            coordinator.start()
+            meetingActivityDetectionCoordinator = coordinator
         }
 
         return Runtime(
@@ -457,18 +670,66 @@ final class AppEnvironmentConfigurer {
             voiceMemoFlowCoordinator: voiceMemoCoordinator,
             hotkeyCoordinator: hotkeyCoordinator,
             meetingAutoStartCoordinator: calendarCoordinator,
-            aiAssistantFlowCoordinator: aiAssistantCoordinator
+            meetingAutoStopCoordinator: meetingAutoStopCoordinator,
+            meetingActivityDetectionCoordinator: meetingActivityDetectionCoordinator
         )
     }
 
+    /// Read presentation preferences before selecting: quiet completion may
+    /// refresh this meeting's open detail, but must not replace another one.
+    /// The queue awaits TranscriptionService's actor-isolated durable save and
+    /// artifact settlement before invoking this synchronous UI handoff. The
+    /// `autoSave` below is folder export, not repository persistence.
+    /// Export, retention, prompts, and both library refreshes run even when
+    /// presentation is suppressed; do not add an asynchronous hop before the
+    /// presentation guard, which would stale the queue's generation/idle check.
+    private func handleMeetingTranscriptReady(
+        _ transcription: Transcription,
+        preferences: AppRuntimePreferencesProtocol,
+        canPresent: Bool,
+        openMainWindow: () -> Void
+    ) {
+        let shouldOpen = canPresent && preferences.openAppAfterMeetingEnd
+        transcriptionViewModel.presentCompletedTranscription(
+            transcription,
+            autoSave: true,
+            runAutoPrompts: true,
+            selectTranscription: shouldOpen
+        )
+        libraryViewModel.loadTranscriptions()
+        meetingsWorkspaceViewModel.refreshRecentMeetings()
+
+        guard canPresent else { return }
+        if shouldOpen {
+            mainWindowState.navigateToTranscription(from: .library)
+            openMainWindow()
+            return
+        }
+
+        let notifyEnabled = preferences.notifyOnMeetingEnd
+        guard notifyEnabled else { return }
+        let text = transcription.cleanTranscript ?? transcription.rawTranscript ?? ""
+        if let content = TranscriptionCompletionNotifier.meetingReadyContent(
+            settingEnabled: notifyEnabled,
+            meetingTitle: transcription.effectiveDisplayTitle,
+            wordCount: Observability.wordCount(text)
+        ) {
+            TranscriptionCompletionPresenter.present(content)
+        }
+    }
+
     func refreshLLMAvailability(in env: AppEnvironment) {
-        let hasConfig = (try? env.llmConfigStore.loadConfig()) != nil
+        let hasConfig = (try? env.llmConfigStore.loadRouteMetadata(for: .analysis)) != nil
         let service: LLMService? = hasConfig ? env.llmService : nil
         transcriptionViewModel.updateLLMAvailability(hasConfig, llmService: service)
         libraryViewModel.updateLLMAvailability(hasConfig, llmService: service)
         chatViewModel.updateLLMService(service)
-        promptResultsViewModel.updateLLMService(service)
-        transformsViewModel.setHasLLMProvider(hasConfig)
+        promptResultsViewModel.updateLLMService(
+            service,
+            cardGenerator: hasConfig ? env.cardGenerationService : nil
+        )
+        transformsViewModel.setHasLLMProvider((try? env.llmConfigStore.loadRouteMetadata(for: .transform)) != nil)
+        promptsViewModel.refreshGenerationSettingsContext()
         liveMeetingCoordinator?.updateLLMService(service)
     }
 }

@@ -6,6 +6,7 @@ import MacParakeetCore
 public final class MeetingsWorkspaceViewModel {
     public enum RecordingStatus: Equatable {
         case ready
+        case starting
         case recording
         case paused
         case finishing
@@ -71,16 +72,40 @@ public final class MeetingsWorkspaceViewModel {
     public let settingsViewModel: SettingsViewModel
     public let llmSettingsViewModel: LLMSettingsViewModel
     public let quickPromptsViewModel: QuickPromptsViewModel
+    public let promptsViewModel: PromptsViewModel
 
     public private(set) var upcomingEvents: [CalendarEvent] = []
     public private(set) var isLoadingUpcomingEvents = false
     public private(set) var calendarErrorMessage: String?
     public var calendarLookAheadDays = 7
     public var upcomingEventLimit = 4
+    /// User-selected type for the next or active meeting. The recording
+    /// coordinator persists the current selection into the active recording;
+    /// its capture snapshot carries that type into final transcription.
+    public var recordingMeetingTypeID: UUID?
+    public private(set) var promptPoliciesByPromptID: [UUID: [PromptMeetingPolicy]] = [:]
+    public var meetingPolicyErrorMessage: String? {
+        promptLabelPolicyErrorMessage ?? promptMeetingPolicyErrorMessage
+    }
+
+    public var meetingClassificationViewModel: MeetingClassificationViewModel {
+        recentMeetingsViewModel.meetingClassificationViewModel
+    }
 
     @ObservationIgnored private let calendarService: any CalendarServicing
+    @ObservationIgnored private var promptMeetingPolicyRepository: (any PromptMeetingPolicyRepositoryProtocol)?
+    @ObservationIgnored private var promptLabelPolicyRepository: (any PromptLabelPolicyRepositoryProtocol)?
+    @ObservationIgnored private var promptLabelPoliciesByPromptID: [UUID: [PromptLabelPolicy]] = [:]
+    private var hasLoadedPromptLabelPolicies = false
+    private var promptLabelPolicyErrorMessage: String?
+    private var promptMeetingPolicyErrorMessage: String?
     @ObservationIgnored private var upcomingEventsTask: Task<Void, Never>?
     @ObservationIgnored private var upcomingEventsGeneration = 0
+    @ObservationIgnored private var promptPolicyLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var promptPolicyLoadGeneration = 0
+    @ObservationIgnored private var promptPolicyMutationTail: Task<Void, Never>?
+    @ObservationIgnored private var promptPolicyMutationGeneration = 0
+    @ObservationIgnored private var promptPolicyCompletedMutationGeneration = 0
     @ObservationIgnored private var hasLoadedInitialState = false
 
     public init(
@@ -89,6 +114,7 @@ public final class MeetingsWorkspaceViewModel {
         settingsViewModel: SettingsViewModel,
         llmSettingsViewModel: LLMSettingsViewModel,
         quickPromptsViewModel: QuickPromptsViewModel? = nil,
+        promptsViewModel: PromptsViewModel? = nil,
         calendarService: any CalendarServicing = CalendarService.shared
     ) {
         self.recentMeetingsViewModel = recentMeetingsViewModel
@@ -96,21 +122,51 @@ public final class MeetingsWorkspaceViewModel {
         self.settingsViewModel = settingsViewModel
         self.llmSettingsViewModel = llmSettingsViewModel
         self.quickPromptsViewModel = quickPromptsViewModel ?? QuickPromptsViewModel()
+        self.promptsViewModel = promptsViewModel ?? PromptsViewModel()
         self.calendarService = calendarService
     }
 
     deinit {
         upcomingEventsTask?.cancel()
+        promptPolicyLoadTask?.cancel()
+        promptPolicyMutationTail?.cancel()
     }
 
     public func configure(
         transcriptionRepo: TranscriptionRepositoryProtocol,
-        quickPromptRepo: QuickPromptRepositoryProtocol? = nil
+        quickPromptRepo: QuickPromptRepositoryProtocol? = nil,
+        promptRepo: PromptRepositoryProtocol? = nil,
+        promptVersionRepository: PromptVersionRepositoryProtocol? = nil,
+        promptCollectionRepository: PromptCollectionRepositoryProtocol? = nil,
+        promptEditingService: PromptEditingServiceProtocol? = nil,
+        meetingTypeRepository: (any MeetingTypeRepositoryProtocol)? = nil,
+        meetingLabelRepository: (any MeetingLabelRepositoryProtocol)? = nil,
+        meetingClassificationService: (any MeetingClassificationServiceProtocol)? = nil,
+        promptMeetingPolicyRepository: (any PromptMeetingPolicyRepositoryProtocol)? = nil,
+        promptLabelPolicyRepository: (any PromptLabelPolicyRepositoryProtocol)? = nil
     ) {
-        recentMeetingsViewModel.configure(transcriptionRepo: transcriptionRepo)
+        recentMeetingsViewModel.configure(
+            transcriptionRepo: transcriptionRepo,
+            meetingTypeRepository: meetingTypeRepository,
+            meetingLabelRepository: meetingLabelRepository,
+            meetingClassificationService: meetingClassificationService
+        )
         if let quickPromptRepo {
             quickPromptsViewModel.configure(repo: quickPromptRepo)
         }
+        if let promptRepo {
+            promptsViewModel.configure(
+                repo: promptRepo,
+                versionRepo: promptVersionRepository,
+                collectionRepo: promptCollectionRepository,
+                editingService: promptEditingService,
+                labelRepository: meetingLabelRepository,
+                labelPolicyRepository: promptLabelPolicyRepository
+            )
+        }
+        self.promptMeetingPolicyRepository = promptMeetingPolicyRepository
+        self.promptLabelPolicyRepository = promptLabelPolicyRepository
+        reloadPromptLabelPolicies()
     }
 
     public func refresh() {
@@ -118,11 +174,15 @@ public final class MeetingsWorkspaceViewModel {
         refreshRecentMeetings()
         refreshUpcomingEvents()
         refreshQuickPrompts()
+        refreshAutoNotes()
     }
 
     public func refreshIfNeeded() {
-        guard !hasLoadedInitialState else { return }
-        refresh()
+        if !hasLoadedInitialState {
+            refresh()
+            return
+        }
+        refreshAutoNotes()
     }
 
     @discardableResult
@@ -154,10 +214,12 @@ public final class MeetingsWorkspaceViewModel {
             do {
                 let events = try await calendarService.fetchUpcomingEvents(days: lookAheadDays)
                 guard let self, !Task.isCancelled, self.upcomingEventsGeneration == generation else { return }
-                self.upcomingEvents = Array(
-                    events
-                        .filter { event in self.shouldShowCalendarEvent(event) }
-                        .prefix(max(0, eventLimit))
+                self.upcomingEvents = Self.collapseRecurringOccurrences(
+                    MeetingMonitor.candidates(
+                        events: events,
+                        config: self.calendarMonitorConfig()
+                    ).map(\.event),
+                    limit: eventLimit
                 )
                 self.isLoadingUpcomingEvents = false
             } catch {
@@ -183,10 +245,300 @@ public final class MeetingsWorkspaceViewModel {
         Array(quickPromptsViewModel.visiblePinned.prefix(2))
     }
 
+    // MARK: - After-each-meeting auto-notes
+
+    @discardableResult
+    public func refreshAutoNotes() -> Task<Void, Never> {
+        promptsViewModel.loadPrompts()
+        reloadPromptLabelPolicies()
+        return loadPromptMeetingPolicies()
+    }
+
+    /// Visible result prompts the user can toggle as meeting auto-notes.
+    /// Hidden prompts can't auto-run, so they're excluded from the card.
+    /// Label targeting uses the same availability rules as post-meeting
+    /// execution for an unlabeled recording. (`promptsViewModel.prompts` is
+    /// already `.result`-only.) While label policies have never loaded, the
+    /// card stays empty instead of treating missing rules as unrestricted.
+    public var meetingAutoNotePrompts: [Prompt] {
+        guard areMeetingAutoNotePoliciesReady else { return [] }
+        return promptsViewModel.prompts.filter {
+            meetingAutoNoteResolution(for: $0).isAvailable
+        }
+    }
+
+    /// Prompts that will actually auto-run after a meeting finishes.
+    public var meetingAutoNoteActivePrompts: [Prompt] {
+        meetingAutoNotePrompts.filter {
+            meetingAutoNoteResolution(for: $0).isAutoRun
+        }
+    }
+
+    public var meetingAutoNoteActiveCount: Int {
+        meetingAutoNoteActivePrompts.count
+    }
+
+    public func isMeetingAutoNote(_ prompt: Prompt) -> Bool {
+        meetingAutoNoteResolution(for: prompt).isAutoRun
+    }
+
+    /// Toggles source-scoped auto-run for `.meeting` on the prompt itself.
+    /// Label availability is not stored here; execution still consults
+    /// `prompt_label_policies` for the completed recording.
+    public func setMeetingAutoNote(_ prompt: Prompt, enabled: Bool) {
+        guard areMeetingAutoNotePoliciesReady else { return }
+        promptsViewModel.setAutoRun(prompt, source: .meeting, enabled: enabled)
+    }
+
+    public func meetingPolicyResolution(
+        for prompt: Prompt,
+        meetingTypeID: UUID?
+    ) -> PromptApplicabilityResolution {
+        guard promptMeetingPolicyRepository != nil else {
+            return PromptApplicabilityResolver.resolve(
+                prompt: prompt,
+                sourceType: .meeting,
+                meetingTypeId: meetingTypeID,
+                policies: [.defaultForNewPrompt(prompt)]
+            )
+        }
+        return PromptApplicabilityResolver.resolve(
+            prompt: prompt,
+            sourceType: .meeting,
+            meetingTypeId: meetingTypeID,
+            policies: promptPoliciesByPromptID[prompt.id] ?? []
+        )
+    }
+
+    public func hasExactMeetingPolicy(for prompt: Prompt, meetingTypeID: UUID?) -> Bool {
+        let policies = promptPoliciesByPromptID[prompt.id] ?? []
+        if let meetingTypeID {
+            return policies.contains { $0.scopeKind == .type && $0.meetingTypeId == meetingTypeID }
+        }
+        return policies.contains { $0.scopeKind == .all && $0.meetingTypeId == nil }
+    }
+
+    @discardableResult
+    public func setMeetingPolicy(
+        prompt: Prompt,
+        meetingTypeID: UUID?,
+        isAvailable: Bool,
+        isAutoRun: Bool
+    ) -> Task<Void, Never> {
+        guard promptMeetingPolicyRepository != nil else { return Task {} }
+        optimisticallySetMeetingPolicy(
+            prompt: prompt,
+            meetingTypeID: meetingTypeID,
+            isAvailable: isAvailable,
+            isAutoRun: isAutoRun
+        )
+        return enqueuePromptPolicyMutation { repository in
+            if let meetingTypeID {
+                _ = try repository.setPolicy(
+                    promptId: prompt.id,
+                    meetingTypeId: meetingTypeID,
+                    isAvailable: isAvailable,
+                    isAutoRun: isAutoRun,
+                    sortOrder: prompt.sortOrder
+                )
+            } else {
+                _ = try repository.setAllMeetingsPolicy(
+                    promptId: prompt.id,
+                    isAvailable: isAvailable,
+                    isAutoRun: isAutoRun,
+                    sortOrder: prompt.sortOrder
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    public func resetMeetingTypePolicy(prompt: Prompt, meetingTypeID: UUID) -> Task<Void, Never> {
+        guard promptMeetingPolicyRepository != nil,
+            let policy = promptPoliciesByPromptID[prompt.id]?.first(where: {
+                $0.scopeKind == .type && $0.meetingTypeId == meetingTypeID
+            })
+        else { return Task {} }
+        promptPoliciesByPromptID[prompt.id]?.removeAll { $0.id == policy.id }
+        return enqueuePromptPolicyMutation { repository in
+            _ = try repository.delete(id: policy.id)
+        }
+    }
+
+    private var areMeetingAutoNotePoliciesReady: Bool {
+        promptLabelPolicyRepository == nil || hasLoadedPromptLabelPolicies
+    }
+
+    private func meetingAutoNoteResolution(for prompt: Prompt) -> PromptLabelApplicabilityResolution {
+        guard areMeetingAutoNotePoliciesReady else {
+            return PromptLabelApplicabilityResolution(
+                isAvailable: false,
+                isAutoRun: false,
+                reason: .noMatchingLabelPolicy
+            )
+        }
+        return PromptLabelApplicabilityResolver.resolve(
+            prompt: prompt,
+            sourceType: .meeting,
+            transcriptionLabelIDs: [],
+            policies: promptLabelPoliciesByPromptID[prompt.id] ?? []
+        )
+    }
+
+    private func reloadPromptLabelPolicies() {
+        guard let promptLabelPolicyRepository else {
+            promptLabelPoliciesByPromptID = [:]
+            hasLoadedPromptLabelPolicies = true
+            promptLabelPolicyErrorMessage = nil
+            return
+        }
+        let promptIDs = Set(promptsViewModel.prompts.map(\.id))
+        do {
+            promptLabelPoliciesByPromptID = Dictionary(
+                grouping: try promptLabelPolicyRepository.fetchPolicies(promptIds: promptIDs),
+                by: \.promptId
+            )
+            hasLoadedPromptLabelPolicies = true
+            promptLabelPolicyErrorMessage = nil
+        } catch {
+            promptLabelPolicyErrorMessage =
+                "Unable to load prompt availability: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func loadPromptMeetingPolicies() -> Task<Void, Never> {
+        guard let promptMeetingPolicyRepository else { return Task {} }
+        promptPolicyLoadTask?.cancel()
+        promptPolicyLoadGeneration += 1
+        let loadGeneration = promptPolicyLoadGeneration
+        let mutationGeneration = promptPolicyMutationGeneration
+        let promptIDs = Set(promptsViewModel.prompts.map(\.id))
+        let task = Task { @MainActor [weak self, promptMeetingPolicyRepository] in
+            do {
+                let policies = try await Task.detached(priority: .userInitiated) {
+                    try promptMeetingPolicyRepository.fetchPolicies(promptIds: promptIDs)
+                }.value
+                guard let self,
+                    !Task.isCancelled,
+                    self.promptPolicyLoadGeneration == loadGeneration,
+                    self.promptPolicyMutationGeneration == mutationGeneration,
+                    self.promptPolicyCompletedMutationGeneration == mutationGeneration
+                else { return }
+                self.promptPoliciesByPromptID = Dictionary(grouping: policies, by: \.promptId)
+                self.promptMeetingPolicyErrorMessage = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self,
+                    !Task.isCancelled,
+                    self.promptPolicyLoadGeneration == loadGeneration,
+                    self.promptPolicyMutationGeneration == mutationGeneration,
+                    self.promptPolicyCompletedMutationGeneration == mutationGeneration
+                else { return }
+                self.promptMeetingPolicyErrorMessage =
+                    "Unable to load prompt availability: \(error.localizedDescription)"
+            }
+        }
+        promptPolicyLoadTask = task
+        return task
+    }
+
+    private func enqueuePromptPolicyMutation(
+        _ operation: @escaping @Sendable (any PromptMeetingPolicyRepositoryProtocol) throws -> Void
+    ) -> Task<Void, Never> {
+        guard let promptMeetingPolicyRepository else { return Task {} }
+        promptPolicyMutationGeneration += 1
+        let mutationGeneration = promptPolicyMutationGeneration
+        promptPolicyLoadTask?.cancel()
+        promptPolicyLoadGeneration += 1
+        let previousMutation = promptPolicyMutationTail
+        let task = Task { @MainActor [weak self, promptMeetingPolicyRepository] in
+            await previousMutation?.value
+            guard !Task.isCancelled else { return }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try operation(promptMeetingPolicyRepository)
+                }.value
+                guard let self else { return }
+                self.promptPolicyCompletedMutationGeneration = max(
+                    self.promptPolicyCompletedMutationGeneration,
+                    mutationGeneration
+                )
+                if self.promptPolicyMutationGeneration == mutationGeneration {
+                    self.promptMeetingPolicyErrorMessage = nil
+                    await self.loadPromptMeetingPolicies().value
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self else { return }
+                self.promptPolicyCompletedMutationGeneration = max(
+                    self.promptPolicyCompletedMutationGeneration,
+                    mutationGeneration
+                )
+                guard self.promptPolicyMutationGeneration == mutationGeneration else { return }
+                self.promptMeetingPolicyErrorMessage =
+                    "Unable to update prompt availability: \(error.localizedDescription)"
+                await self.loadPromptMeetingPolicies().value
+            }
+        }
+        promptPolicyMutationTail = task
+        return task
+    }
+
+    private func optimisticallySetMeetingPolicy(
+        prompt: Prompt,
+        meetingTypeID: UUID?,
+        isAvailable: Bool,
+        isAutoRun: Bool
+    ) {
+        var policies = promptPoliciesByPromptID[prompt.id] ?? []
+        let existing = policies.first { policy in
+            meetingTypeID.map { policy.scopeKind == .type && policy.meetingTypeId == $0 }
+                ?? (policy.scopeKind == .all && policy.meetingTypeId == nil)
+        }
+        let now = Date()
+        let policy = PromptMeetingPolicy(
+            id: existing?.id ?? UUID(),
+            promptId: prompt.id,
+            scopeKind: meetingTypeID == nil ? .all : .type,
+            meetingTypeId: meetingTypeID,
+            isAvailable: isAvailable,
+            isAutoRun: isAvailable && isAutoRun,
+            sortOrder: prompt.sortOrder,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now
+        )
+        policies.removeAll { $0.id == policy.id }
+        policies.append(policy)
+        promptPoliciesByPromptID[prompt.id] = policies
+    }
+
+    /// Auto-notes need a configured AI provider to generate. `false` only when
+    /// no provider is set up yet (the card shows a "Set up AI" prompt instead
+    /// of dead toggles); a chosen-but-unreachable provider still shows toggles.
+    public var isAutoNotesConfigured: Bool {
+        if case .setupNeeded = intelligenceStatus { return false }
+        return true
+    }
+
+    /// Display name of the configured provider, for the card's "Uses …" line.
+    public var autoNotesProviderName: String? {
+        switch intelligenceStatus {
+        case .ready(let displayName, _), .cannotConnect(let displayName, _):
+            return displayName
+        case .setupNeeded:
+            return nil
+        }
+    }
+
     public var recordingStatus: RecordingStatus {
         switch meetingPillViewModel.state {
         case .idle, .completed:
             return .ready
+        case .starting:
+            return .starting
         case .recording:
             return .recording
         case .paused:
@@ -202,7 +554,7 @@ public final class MeetingsWorkspaceViewModel {
 
     public var hasActiveRecording: Bool {
         switch recordingStatus {
-        case .recording, .paused, .finishing, .transcribing:
+        case .starting, .recording, .paused, .finishing, .transcribing:
             return true
         case .ready, .error:
             return false
@@ -244,36 +596,39 @@ public final class MeetingsWorkspaceViewModel {
 
         if settingsViewModel.pendingMeetingRecoveryCount > 0 {
             let count = settingsViewModel.pendingMeetingRecoveryCount
-            items.append(AttentionItem(
-                id: "meeting-recovery",
-                severity: .required,
-                title: "Interrupted recording",
-                detail: "\(count) partial recording\(count == 1 ? "" : "s") can be recovered.",
-                actionTitle: "Recover",
-                action: .recoverMeetings
-            ))
+            items.append(
+                AttentionItem(
+                    id: "meeting-recovery",
+                    severity: .required,
+                    title: "Interrupted recording",
+                    detail: "\(count) partial recording\(count == 1 ? "" : "s") can be recovered.",
+                    actionTitle: "Recover",
+                    action: .recoverMeetings
+                ))
         }
 
         if case .error(let message) = recordingStatus {
-            items.append(AttentionItem(
-                id: "recording-error",
-                severity: .required,
-                title: "Recording stopped",
-                detail: message,
-                actionTitle: "Record Again",
-                action: .recordMeeting
-            ))
+            items.append(
+                AttentionItem(
+                    id: "recording-error",
+                    severity: .required,
+                    title: "Recording stopped",
+                    detail: message,
+                    actionTitle: "Record Again",
+                    action: .recordMeeting
+                ))
         }
 
         if case .cannotConnect(let displayName, let message) = intelligenceStatus {
-            items.append(AttentionItem(
-                id: "ai-unavailable",
-                severity: .recommended,
-                title: "\(displayName) unavailable",
-                detail: message,
-                actionTitle: "Open AI Settings",
-                action: .openAISettings
-            ))
+            items.append(
+                AttentionItem(
+                    id: "ai-unavailable",
+                    severity: .recommended,
+                    title: "\(displayName) unavailable",
+                    detail: message,
+                    actionTitle: "Open AI Settings",
+                    action: .openAISettings
+                ))
         }
 
         return items
@@ -285,19 +640,76 @@ public final class MeetingsWorkspaceViewModel {
             && settingsViewModel.calendarPermissionStatus == .granted
     }
 
-    private func shouldShowCalendarEvent(_ event: CalendarEvent) -> Bool {
-        if let calendarIdentifier = event.calendarIdentifier,
-           settingsViewModel.calendarExcludedIdentifiers.contains(calendarIdentifier) {
-            return false
-        }
+    /// Shared candidate filter with the auto-start coordinator.
+    private func calendarMonitorConfig() -> MeetingMonitor.Config {
+        MeetingMonitor.Config(
+            mode: settingsViewModel.calendarAutoStartMode,
+            reminderMinutes: settingsViewModel.calendarReminderMinutes,
+            triggerFilter: settingsViewModel.meetingTriggerFilter,
+            excludedCalendarIdentifiers: settingsViewModel.calendarExcludedIdentifiers,
+            skippedOccurrences: settingsViewModel.calendarSkippedOccurrences,
+            skippedEvents: settingsViewModel.calendarSkippedEvents
+        )
+    }
 
-        switch settingsViewModel.meetingTriggerFilter {
-        case .withLink:
-            return event.meetUrl != nil
-        case .withParticipants:
-            return !event.participants.isEmpty
-        case .allEvents:
-            return true
+    public func skipScope(for event: CalendarEvent) -> CalendarSkipScope? {
+        CalendarSkip.matches(
+            event,
+            occurrences: settingsViewModel.calendarSkippedOccurrences,
+            events: settingsViewModel.calendarSkippedEvents
+        )
+    }
+
+    public func skipThisMeeting(_ event: CalendarEvent) {
+        if event.isRecurring {
+            settingsViewModel.skipOccurrence(event)
+        } else {
+            settingsViewModel.skipEvent(event)
         }
+    }
+
+    public func skipThisRepeatingMeeting(_ event: CalendarEvent) {
+        settingsViewModel.skipEvent(event)
+    }
+
+    public func unskipThisMeeting(_ event: CalendarEvent) {
+        if skipScope(for: event) == .event {
+            settingsViewModel.unskipEvent(event)
+        } else {
+            settingsViewModel.unskipOccurrence(event)
+        }
+    }
+
+    public func unskipThisRepeatingMeeting(_ event: CalendarEvent) {
+        settingsViewModel.unskipEvent(event)
+    }
+
+    /// Collapses occurrences of a recurring series down to its soonest
+    /// occurrence, then caps the list to `limit`.
+    ///
+    /// Every occurrence of a recurring series shares one `CalendarEvent.id`
+    /// (EventKit's `eventIdentifier` — see the identity note in
+    /// `CalendarEvent.swift`). Two reasons this matters here:
+    ///   1. The "Upcoming" preview should list *distinct* meetings, not the
+    ///      same daily standup four times pushing every other meeting out of a
+    ///      4-row preview.
+    ///   2. The view renders `ForEach(upcomingEvents)` keyed on `id`, so
+    ///      duplicate ids would give SwiftUI "undefined results" (collapsed or
+    ///      mis-diffed rows).
+    /// This collapse is display-only: `MeetingMonitor`/the coordinator still
+    /// act on *every* occurrence (they key on `dedupeKey`, id + start time).
+    /// Picks the soonest occurrence per id regardless of input order so the
+    /// preview never depends on the service's sort guarantee.
+    static func collapseRecurringOccurrences(_ events: [CalendarEvent], limit: Int) -> [CalendarEvent] {
+        var soonestByID: [String: CalendarEvent] = [:]
+        for event in events {
+            if let existing = soonestByID[event.id], existing.startTime <= event.startTime { continue }
+            soonestByID[event.id] = event
+        }
+        return Array(
+            soonestByID.values
+                .sorted { $0.startTime < $1.startTime }
+                .prefix(max(0, limit))
+        )
     }
 }

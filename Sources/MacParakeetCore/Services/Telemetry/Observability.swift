@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum ObservabilityOutcome: String, Sendable {
     case success
@@ -11,7 +12,9 @@ public enum ObservabilityOutcome: String, Sendable {
 public enum ObservabilityInputKind: String, Sendable {
     case audio
     case video
+    case media
     case youtube
+    case podcast
     case meeting
     case unknown
 }
@@ -43,8 +46,32 @@ public struct ObservabilityOperationContext: Sendable, Equatable {
     }
 }
 
+public enum ObservabilityCaptureConsumer: String, Sendable {
+    case meeting
+    case dictation
+}
+
+public struct ObservabilityCaptureCorrelation: Sendable, Equatable {
+    public let workflowID: String
+    public let consumer: ObservabilityCaptureConsumer
+
+    public init(workflowID: String, consumer: ObservabilityCaptureConsumer) {
+        self.workflowID = workflowID
+        self.consumer = consumer
+    }
+}
+
 public enum Observability {
+    /// Ephemeral identity of this process, shared by telemetry, local audio
+    /// diagnostics, and crash metadata. Never reuse the uploading process's ID
+    /// as the identity of a previously crashed process.
+    public static let processSessionID = UUID().uuidString.lowercased()
     @TaskLocal public static var currentOperationContext: ObservabilityOperationContext?
+    // Keep at most one workflow per consumer, ordered by their distinct begin calls.
+    // A short dictation can temporarily own attribution without losing an ongoing meeting.
+    private static let captureCorrelations = OSAllocatedUnfairLock<[ObservabilityCaptureCorrelation]>(
+        initialState: []
+    )
 
     public static func withOperationContext<T: Sendable>(
         _ context: ObservabilityOperationContext,
@@ -92,6 +119,71 @@ public enum Observability {
 
     public static func operationID() -> String {
         UUID().uuidString
+    }
+
+    public static func beginCaptureCorrelation(_ correlation: ObservabilityCaptureCorrelation) {
+        guard UUID(uuidString: correlation.workflowID) != nil else { return }
+        captureCorrelations.withLock { active in
+            guard !active.contains(correlation) else { return }
+            active.removeAll { $0.consumer == correlation.consumer }
+            active.append(correlation)
+            publishCrashConsumers(active)
+        }
+    }
+
+    public static func endCaptureCorrelation(workflowID: String) {
+        captureCorrelations.withLock { active in
+            let previousCount = active.count
+            active.removeAll { $0.workflowID == workflowID }
+            if active.count != previousCount {
+                publishCrashConsumers(active)
+            }
+        }
+    }
+
+    public static var currentCaptureCorrelation: ObservabilityCaptureCorrelation? {
+        captureCorrelations.withLock { $0.last }
+    }
+
+    static func resetCaptureCorrelation() {
+        captureCorrelations.withLock {
+            $0.removeAll()
+            CrashAudioContext.setRegisteredConsumers(0)
+        }
+    }
+
+    private static func publishCrashConsumers(_ active: [ObservabilityCaptureCorrelation]) {
+        var mask: UInt8 = 0
+        for correlation in active {
+            switch correlation.consumer {
+            case .dictation: mask |= 1
+            case .meeting: mask |= 2
+            }
+        }
+        CrashAudioContext.setRegisteredConsumers(mask)
+    }
+
+    public static func sanitizedGitCommit(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "unknown" { return "unknown" }
+        guard trimmed.count >= 7, trimmed.count <= 40,
+            trimmed.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) })
+        else {
+            return "unknown"
+        }
+        return trimmed.lowercased()
+    }
+
+    public static func sanitizedBuildNumber(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64,
+            trimmed.unicodeScalars.allSatisfy({
+                CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "_" || $0 == "-"
+            })
+        else {
+            return "unknown"
+        }
+        return trimmed
     }
 
     public static func durationSeconds(since startedAt: Date) -> Double {
@@ -153,14 +245,54 @@ public enum Observability {
     }
 
     public static func wordCount(_ text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).count
+        var count = 0
+        var inWord = false
+        for character in text {
+            if character.isWhitespace {
+                inWord = false
+            } else if !inWord {
+                count += 1
+                inWord = true
+            }
+        }
+        return count
+    }
+
+    /// Coarsen an exact word count into a range label before it leaves the device.
+    /// Exact counts are highly identifying on a small cohort (audit AUDIT-022);
+    /// the bucket keeps the distribution analytically useful without the fingerprint.
+    public static func wordCountBucket(_ count: Int) -> String {
+        switch count {
+        case ..<1: return "none"
+        case 1...9: return "1_9"
+        case 10...49: return "10_49"
+        case 50...99: return "50_99"
+        case 100...249: return "100_249"
+        case 250...499: return "250_499"
+        case 500...999: return "500_999"
+        default: return "gte_1000"
+        }
+    }
+
+    /// Coarsen an exact processing/elapsed time (seconds) into a range label, for
+    /// the same fingerprinting reason as `wordCountBucket` (audit AUDIT-022).
+    public static func processingSecondsBucket(_ seconds: Double) -> String {
+        switch seconds {
+        case ..<1: return "lt_1s"
+        case 1..<5: return "1_5s"
+        case 5..<15: return "5_15s"
+        case 15..<30: return "15_30s"
+        case 30..<60: return "30_60s"
+        case 60..<120: return "60_120s"
+        default: return "gte_120s"
+        }
     }
 
     private static let audioExtensions: Set<String> = [
-        "aac", "aif", "aiff", "caf", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma"
+        "aac", "aif", "aiff", "caf", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma",
     ]
 
     private static let videoExtensions: Set<String> = [
-        "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm", "wmv"
+        "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm", "wmv",
     ]
 }

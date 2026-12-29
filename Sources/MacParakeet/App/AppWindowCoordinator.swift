@@ -3,6 +3,47 @@ import SwiftUI
 import MacParakeetCore
 import MacParakeetViewModels
 
+/// Tracks which `NSWindow` instance is the current main window, isolated from
+/// `AppWindowCoordinator`'s large view-model graph so the close/reopen
+/// bookkeeping can be unit tested directly.
+///
+/// AppKit is still mid-teardown of a closing window when `windowWillClose(_:)`
+/// runs, so this defers the actual `contentView` release until after that
+/// callback returns.
+@MainActor
+struct MainWindowLifecycle {
+    private(set) var window: NSWindow?
+
+    var hasWindow: Bool { window != nil }
+
+    mutating func opened(_ window: NSWindow) {
+        self.window = window
+    }
+
+    /// Detaches `closingWindow` if it is still the tracked window, so an
+    /// immediate reopen can create a fresh instance, then defers that
+    /// window's content teardown until after AppKit finishes closing it.
+    /// Returns the detached window, or `nil` if `closingWindow` is already
+    /// stale (e.g. a late/duplicate notification for a window a prior close
+    /// already detached, possibly superseded by a replacement) — in which
+    /// case no teardown is scheduled and the replacement is left untouched.
+    @discardableResult
+    mutating func windowWillClose(_ closingWindow: NSWindow) -> NSWindow? {
+        guard closingWindow === window else { return nil }
+        window = nil
+        // Clearing contentView here would tear down the NSHostingView while
+        // AppKit is still walking through this window's own close teardown.
+        // Defer that release until after AppKit finishes. `closingWindow` is
+        // this exact window instance, not a re-read of `window` (which may
+        // already track a replacement from an immediate reopen), so only
+        // this window's content is ever released.
+        DispatchQueue.main.async {
+            closingWindow.contentView = nil
+        }
+        return closingWindow
+    }
+}
+
 @MainActor
 final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     private let mainWindowState: MainWindowState
@@ -10,7 +51,7 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     private let historyViewModel: DictationHistoryViewModel
     private let settingsViewModel: SettingsViewModel
     private let llmSettingsViewModel: LLMSettingsViewModel
-    private let aiAssistantSettingsViewModel: AIAssistantSettingsViewModel
+    private let voiceProfilesViewModel: VoiceProfilesViewModel
     private let chatViewModel: TranscriptChatViewModel
     private let promptResultsViewModel: PromptResultsViewModel
     private let promptsViewModel: PromptsViewModel
@@ -19,10 +60,26 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     private let textSnippetsViewModel: TextSnippetsViewModel
     private let vocabularyBackupViewModel: VocabularyBackupViewModel
     private let feedbackViewModel: FeedbackViewModel
+    /// Set once the environment finishes bootstrapping. The menu bar is live
+    /// before that, so an earlier open is deferred and replayed from here.
+    var appProfilesViewModel: AppProfilesViewModel? {
+        didSet {
+            if appProfilesViewModel != nil, pendingMainWindowOpen {
+                pendingMainWindowOpen = false
+                openMainWindow()
+            }
+        }
+    }
+    private var pendingMainWindowOpen = false
     private let libraryViewModel: TranscriptionLibraryViewModel
+    private let askWorkspaceViewModel: AskWorkspaceViewModel
     private let meetingsWorkspaceViewModel: MeetingsWorkspaceViewModel
     private let meetingPillViewModel: MeetingRecordingPillViewModel
+    private let meetingSplitViewModel: MeetingSplitViewModel
+    private let meetingImportViewModel: MeetingImportViewModel
+    private let shareManagementViewModel: ShareManagementViewModel?
     private let onRecordMeeting: () -> Void
+    private let onOpenAskSource: (UUID) -> Void
     private let onRecordMeetingFromWorkspace: () -> Void
     private let onRecordVoiceMemo: () -> Void
     private let onPauseToggleMeeting: (() -> Void)?
@@ -30,7 +87,8 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     private let onQuit: () -> Void
     private let isOnboardingVisible: () -> Bool
 
-    private var mainWindow: NSWindow?
+    private var mainWindowLifecycle = MainWindowLifecycle()
+    private var mainWindow: NSWindow? { mainWindowLifecycle.window }
 
     init(
         mainWindowState: MainWindowState,
@@ -38,7 +96,7 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
         historyViewModel: DictationHistoryViewModel,
         settingsViewModel: SettingsViewModel,
         llmSettingsViewModel: LLMSettingsViewModel,
-        aiAssistantSettingsViewModel: AIAssistantSettingsViewModel,
+        voiceProfilesViewModel: VoiceProfilesViewModel,
         chatViewModel: TranscriptChatViewModel,
         promptResultsViewModel: PromptResultsViewModel,
         promptsViewModel: PromptsViewModel,
@@ -48,9 +106,14 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
         vocabularyBackupViewModel: VocabularyBackupViewModel,
         feedbackViewModel: FeedbackViewModel,
         libraryViewModel: TranscriptionLibraryViewModel,
+        askWorkspaceViewModel: AskWorkspaceViewModel,
         meetingsWorkspaceViewModel: MeetingsWorkspaceViewModel,
         meetingPillViewModel: MeetingRecordingPillViewModel,
+        meetingSplitViewModel: MeetingSplitViewModel,
+        meetingImportViewModel: MeetingImportViewModel,
+        shareManagementViewModel: ShareManagementViewModel? = nil,
         onRecordMeeting: @escaping () -> Void,
+        onOpenAskSource: @escaping (UUID) -> Void,
         onRecordMeetingFromWorkspace: @escaping () -> Void,
         onRecordVoiceMemo: @escaping () -> Void,
         onPauseToggleMeeting: (() -> Void)? = nil,
@@ -63,7 +126,7 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
         self.historyViewModel = historyViewModel
         self.settingsViewModel = settingsViewModel
         self.llmSettingsViewModel = llmSettingsViewModel
-        self.aiAssistantSettingsViewModel = aiAssistantSettingsViewModel
+        self.voiceProfilesViewModel = voiceProfilesViewModel
         self.chatViewModel = chatViewModel
         self.promptResultsViewModel = promptResultsViewModel
         self.promptsViewModel = promptsViewModel
@@ -73,9 +136,14 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
         self.vocabularyBackupViewModel = vocabularyBackupViewModel
         self.feedbackViewModel = feedbackViewModel
         self.libraryViewModel = libraryViewModel
+        self.askWorkspaceViewModel = askWorkspaceViewModel
         self.meetingsWorkspaceViewModel = meetingsWorkspaceViewModel
         self.meetingPillViewModel = meetingPillViewModel
+        self.meetingSplitViewModel = meetingSplitViewModel
+        self.meetingImportViewModel = meetingImportViewModel
+        self.shareManagementViewModel = shareManagementViewModel
         self.onRecordMeeting = onRecordMeeting
+        self.onOpenAskSource = onOpenAskSource
         self.onRecordMeetingFromWorkspace = onRecordMeetingFromWorkspace
         self.onRecordVoiceMemo = onRecordVoiceMemo
         self.onPauseToggleMeeting = onPauseToggleMeeting
@@ -89,6 +157,10 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     }
 
     func openMainWindow() {
+        guard appProfilesViewModel != nil else {
+            pendingMainWindowOpen = true
+            return
+        }
         if mainWindow == nil {
             createMainWindow()
         }
@@ -111,17 +183,17 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     }
 
     func applyActivationPolicyFromSettings() {
-        let menuBarOnly = settingsViewModel.menuBarOnlyMode
-        let wasMainWindowVisible = mainWindow?.isVisible ?? false
-        let mode: NSApplication.ActivationPolicy = menuBarOnly ? .accessory : .regular
-        NSApp.setActivationPolicy(mode)
+        NSApp.setActivationPolicy(Self.activationPolicy(
+            menuBarOnlyMode: settingsViewModel.menuBarOnlyMode,
+            hasVisiblePrimaryWindow: hasVisiblePrimaryWindow
+        ))
+    }
 
-        // macOS hides all windows when switching to .accessory policy.
-        // Re-show the main window so the user isn't surprised by it disappearing.
-        if menuBarOnly && wasMainWindowVisible {
-            mainWindow?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+    static func activationPolicy(
+        menuBarOnlyMode: Bool,
+        hasVisiblePrimaryWindow: Bool
+    ) -> NSApplication.ActivationPolicy {
+        menuBarOnlyMode && !hasVisiblePrimaryWindow ? .accessory : .regular
     }
 
     func makeDockMenu() -> NSMenu {
@@ -169,13 +241,14 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     }
 
     private func createMainWindow() {
+        guard let appProfilesViewModel else { return }
         let contentView = MainWindowView(
             state: mainWindowState,
             transcriptionViewModel: transcriptionViewModel,
             historyViewModel: historyViewModel,
             settingsViewModel: settingsViewModel,
             llmSettingsViewModel: llmSettingsViewModel,
-            aiAssistantSettingsViewModel: aiAssistantSettingsViewModel,
+            voiceProfilesViewModel: voiceProfilesViewModel,
             chatViewModel: chatViewModel,
             promptResultsViewModel: promptResultsViewModel,
             promptsViewModel: promptsViewModel,
@@ -184,10 +257,16 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
             textSnippetsViewModel: textSnippetsViewModel,
             vocabularyBackupViewModel: vocabularyBackupViewModel,
             feedbackViewModel: feedbackViewModel,
+            appProfilesViewModel: appProfilesViewModel,
             libraryViewModel: libraryViewModel,
+            askWorkspaceViewModel: askWorkspaceViewModel,
             meetingsWorkspaceViewModel: meetingsWorkspaceViewModel,
             meetingPillViewModel: meetingPillViewModel,
+            meetingSplitViewModel: meetingSplitViewModel,
+            meetingImportViewModel: meetingImportViewModel,
+            shareManagementViewModel: shareManagementViewModel,
             onRecordMeeting: onRecordMeeting,
+            onOpenAskSource: onOpenAskSource,
             onRecordMeetingFromWorkspace: onRecordMeetingFromWorkspace,
             onRecordVoiceMemo: onRecordVoiceMemo,
             onPauseToggleMeeting: onPauseToggleMeeting,
@@ -217,7 +296,7 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
         window.delegate = self
         window.isReleasedWhenClosed = false
 
-        mainWindow = window
+        mainWindowLifecycle.opened(window)
     }
 
     func windowDidBecomeMain(_ notification: Notification) {
@@ -226,7 +305,9 @@ final class AppWindowCoordinator: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        guard let window = notification.object as? NSWindow,
+            mainWindowLifecycle.windowWillClose(window) != nil
+        else { return }
         // Delay slightly so macOS finishes closing the window before we check visibility.
         Task { @MainActor [weak self] in
             self?.hideDockIconIfNeeded()

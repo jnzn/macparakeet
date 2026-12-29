@@ -237,6 +237,30 @@ public struct HotkeyTrigger: Sendable {
         return Self.eventFlags(for: modifiers)
     }
 
+    /// Event-flag bits that exact-match chord consumers must ignore.
+    /// Hardware function-family keys (F-keys, arrows, nav cluster) carry
+    /// NX_SECONDARYFNMASK on their own events while synthetic events
+    /// (Karabiner/QMK) often don't. For chords on those keys that don't
+    /// themselves require fn, the bit is noise, not a held modifier.
+    public var ignoredChordEventFlags: UInt64 {
+        guard kind == .chord,
+              let code = keyCode,
+              KeyCodeNames.isFunctionFamilyKeyCode(code),
+              !(chordModifiers?.contains("fn") ?? false) else {
+            return 0
+        }
+        return Self.maskSecondaryFn
+    }
+
+    /// Exact match of this chord's modifiers among the five relevant bits.
+    /// Function-family chords that do not themselves require fn ignore the
+    /// phantom `NX_SECONDARYFNMASK` bit macOS sets on those key events.
+    public func chordEventMatches(flags: UInt64) -> Bool {
+        guard kind == .chord else { return false }
+        let relevant = flags & Self.relevantModifierBits
+        return relevant & ~ignoredChordEventFlags == chordEventFlags
+    }
+
     public var modifierChordEventFlags: UInt64 {
         Self.eventFlags(for: normalizedModifierChordComponents.map(\.modifierName))
     }
@@ -589,6 +613,13 @@ public struct HotkeyTrigger: Sendable {
         }
     }
 
+    /// Chords on one terminal key with different modifiers do not overlap, yet a
+    /// take held by one cannot tell the other's key events from its own once two
+    /// keyboards send that key. Dictation pairs that must not interfere reject it.
+    public func sharesChordKey(with other: HotkeyTrigger) -> Bool {
+        kind == .chord && other.kind == .chord && keyCode != nil && keyCode == other.keyCode
+    }
+
     public func conflicts(
         with other: HotkeyTrigger,
         selfMode: ConflictMode = .exclusive,
@@ -672,11 +703,14 @@ public struct HotkeyTrigger: Sendable {
     // MARK: - Persistence
 
     public static let defaultsKey = "hotkeyTrigger"
+    public static let alternateHandsFreeDefaultsKey = "alternateHandsFreeHotkeyTrigger"
+    public static let alternatePushToTalkDefaultsKey = "alternatePushToTalkHotkeyTrigger"
     public static let pushToTalkDefaultsKey = "pushToTalkHotkeyTrigger"
     public static let meetingDefaultsKey = "meetingHotkeyTrigger"
     public static let voiceMemoDefaultsKey = "voiceMemoHotkeyTrigger"
     public static let fileTranscriptionDefaultsKey = "fileTranscriptionHotkeyTrigger"
     public static let youtubeTranscriptionDefaultsKey = "youtubeTranscriptionHotkeyTrigger"
+    public static let dictationAIPolishDefaultsKey = "dictationAIPolishHotkeyTrigger"
 
     /// Legacy modifier names from the old TriggerKey enum.
     private static let legacyModifiers: [String: HotkeyTrigger] = [

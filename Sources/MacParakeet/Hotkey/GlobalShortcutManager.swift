@@ -5,56 +5,33 @@ import MacParakeetCore
 /// Lightweight global shortcut listener for immediate actions like toggling
 /// meeting recording. Unlike `HotkeyManager`, this does not model hold or
 /// dictation gesture handling.
+///
+/// **Threading.** Matching runs entirely on `EventTapThread`, so a stalled
+/// main thread cannot delay other apps' keystrokes (#1142). `onTrigger` is
+/// called on the tap thread; set it before `start()` and hop to the main actor
+/// for any UI work. `start()` and `stop()` are called from the main thread;
+/// matching state is only touched while no tap is running or from the tap.
 public final class GlobalShortcutManager {
-    /// Fired on every press (hotkey down). Together with `onRelease` this
-    /// enables hold-to-talk gestures.
     public var onTrigger: (() -> Void)?
-    /// Fired on key-up for every press.
-    public var onRelease: (() -> Void)?
-    /// Fired when the user double-taps the hotkey within
-    /// `doubleTapWindowSeconds`. When set, `onTrigger` still fires on each
-    /// press — consumers decide how to reconcile the two (typically:
-    /// ignore onTrigger while a bubble is open, use onDoubleTap to open
-    /// a locked-listening bubble, use onRelease of a long press for
-    /// hold-to-talk). Nil means double-taps are treated as regular
-    /// press/release pairs.
-    public var onDoubleTap: (() -> Void)?
-
-    /// Max interval between two press events to count as a double-tap.
-    public var doubleTapWindowSeconds: TimeInterval = 0.35
 
     private let trigger: HotkeyTrigger
-    private let requiredChordFlags: UInt64
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var retainedSelf: Unmanaged<GlobalShortcutManager>?
-    private var installedRunLoop: CFRunLoop?
+    private var backgroundTap: BackgroundEventTap?
     private var targetModifierWasPressed = false
     private var triggerKeyIsPressed = false
     private var modifierChordRequiredWasPressed = false
     private var modifierChordTriggeredDuringPress = false
     private var modifierChordBlockedUntilRelease = false
-    /// Timestamp of the last press — used for double-tap detection when
-    /// `onDoubleTap` is set.
-    private var lastPressAt: Date?
 
     public init(trigger: HotkeyTrigger) {
         self.trigger = trigger
-        self.requiredChordFlags = trigger.chordEventFlags
     }
 
     deinit {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource, let runLoop = installedRunLoop {
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-        }
-        retainedSelf?.release()
+        backgroundTap?.stop()
     }
 
     public func start() -> Bool {
-        if eventTap != nil {
+        if backgroundTap != nil {
             stop()
         }
 
@@ -62,49 +39,26 @@ public final class GlobalShortcutManager {
             | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
+        // No tap is running yet, so this cannot race the tap thread.
+        recoverFromDisabledTap()
+        guard let tap = BackgroundEventTap.start(
             options: .defaultTap,
             eventsOfInterest: eventMask,
-            callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(refcon).takeUnretainedValue()
-                return manager.handleEvent(type: type, event: event)
-            },
-            userInfo: {
-                let retained = Unmanaged.passRetained(self)
-                self.retainedSelf = retained
-                return retained.toOpaque()
-            }()
+            handler: { [weak self] type, event in
+                guard let self else { return Unmanaged.passUnretained(event) }
+                return self.handleEvent(type: type, event: event)
+            }
         ) else {
-            retainedSelf?.release()
-            retainedSelf = nil
             return false
         }
-
-        eventTap = tap
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        let runLoop = CFRunLoopGetCurrent()
-        installedRunLoop = runLoop
-        CFRunLoopAddSource(runLoop, runLoopSource, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        recoverFromDisabledTap()
+        backgroundTap = tap
         return true
     }
 
     public func stop() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource, let runLoop = installedRunLoop {
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-        }
-        retainedSelf?.release()
-        retainedSelf = nil
-        eventTap = nil
-        runLoopSource = nil
-        installedRunLoop = nil
+        // Returns only after the tap thread has stopped calling back.
+        backgroundTap?.stop()
+        backgroundTap = nil
         targetModifierWasPressed = false
         triggerKeyIsPressed = false
         modifierChordRequiredWasPressed = false
@@ -112,12 +66,19 @@ public final class GlobalShortcutManager {
         modifierChordBlockedUntilRelease = false
     }
 
-    private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    var runLoopSourceForTesting: CFRunLoopSource? {
+        backgroundTap?.runLoopSourceForTesting
+    }
+
+    /// Runs on the tap thread.
+    func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
+            // `BackgroundEventTap` already re-enabled the tap.
             recoverFromDisabledTap()
+            return Unmanaged.passUnretained(event)
+        }
+
+        if AppGeneratedEventMarker.isMarked(event) {
             return Unmanaged.passUnretained(event)
         }
 
@@ -244,35 +205,15 @@ public final class GlobalShortcutManager {
             guard keyCode == triggerCode else { return Unmanaged.passUnretained(event) }
             guard !triggerKeyIsPressed else { return nil }
             triggerKeyIsPressed = true
-            emitPress()
+            onTrigger?()
             return nil
         case .keyUp:
             guard keyCode == triggerCode else { return Unmanaged.passUnretained(event) }
-            let wasPressed = triggerKeyIsPressed
             triggerKeyIsPressed = false
-            if wasPressed { onRelease?() }
             return nil
         default:
             return Unmanaged.passUnretained(event)
         }
-    }
-
-    /// Dispatch a press event. Detects double-taps: if this press lands
-    /// within `doubleTapWindowSeconds` of the previous press AND the
-    /// consumer registered an `onDoubleTap` handler, fire onDoubleTap ONLY
-    /// (suppress onTrigger for that second press) so flow coordinators
-    /// don't double-process the gesture. Otherwise fires onTrigger normally.
-    private func emitPress() {
-        let now = Date()
-        if let prev = lastPressAt,
-           now.timeIntervalSince(prev) <= doubleTapWindowSeconds,
-           onDoubleTap != nil {
-            onDoubleTap?()
-            lastPressAt = nil
-            return
-        }
-        lastPressAt = now
-        onTrigger?()
     }
 
     private func handleChordEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -354,16 +295,15 @@ public final class GlobalShortcutManager {
         switch type {
         case .keyDown:
             guard keyCode == triggerCode else { return false }
-            guard flags == requiredChordFlags else { return false }
+            guard trigger.chordEventMatches(flags: flags) else { return false }
             guard !triggerKeyIsPressed else { return true }
             triggerKeyIsPressed = true
-            emitPress()
+            onTrigger?()
             return true
         case .keyUp:
             guard keyCode == triggerCode else { return false }
             guard triggerKeyIsPressed else { return false }
             triggerKeyIsPressed = false
-            onRelease?()
             return true
         default:
             return false

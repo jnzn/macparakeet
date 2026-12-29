@@ -13,14 +13,39 @@ final class AskProviderCatalogTests: XCTestCase {
         func loadAPIKey() throws -> String? { global.flatMap { keys[$0.id] } }
         func loadAPIKey(for provider: LLMProviderID) throws -> String? { keys[provider] }
         func saveAPIKey(_ key: String) throws {}
-        func deleteAPIKey() throws {}
+        func deleteAPIKey(for provider: LLMProviderID) throws {}
         func updateModelName(_ modelName: String) throws {}
+        func loadConfig(for task: LLMTaskGroup) throws -> LLMProviderConfig? { global }
+        func updateModelName(_ modelName: String, for task: LLMTaskGroup, expected: LLMModelSelectionRoute) throws -> Bool { false }
+        func loadTaskOverride(_ task: LLMTaskGroup) throws -> LLMProviderConfig? { nil }
+        func saveTaskOverride(_ config: LLMProviderConfig?, for task: LLMTaskGroup) throws -> LLMModelSelectionRoute? { nil }
+        func loadConfigMetadata() throws -> LLMProviderConfig? { global }
+        func loadTaskOverrideMetadata(_ task: LLMTaskGroup) throws -> LLMProviderConfig? { nil }
+        func loadRouteMetadata(for task: LLMTaskGroup) throws -> LLMModelSelectionRoute? {
+            global.map { LLMModelSelectionRoute(config: $0, isOverride: false) }
+        }
+    }
+
+    /// All existing tests pin Apple On-Device availability to `false` so
+    /// they stay deterministic regardless of the running machine's actual
+    /// OS version / Apple Intelligence state (see testAppleOnDevice* below
+    /// for that behavior specifically).
+    private func makeCatalog(
+        store: StubConfigStore,
+        cliResolver: @escaping @Sendable (String) -> Bool = { _ in false },
+        appleOnDeviceAvailable: @escaping @Sendable () -> Bool = { false }
+    ) -> AskProviderCatalog {
+        AskProviderCatalog(
+            configStore: store,
+            cliResolver: cliResolver,
+            appleOnDeviceAvailable: appleOnDeviceAvailable
+        )
     }
 
     func testDefaultOptionAlwaysFirst() {
         let store = StubConfigStore()
         store.global = .ollama()
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { _ in false })
+        let catalog = makeCatalog(store: store)
 
         let options = catalog.availableOptions()
 
@@ -34,7 +59,7 @@ final class AskProviderCatalogTests: XCTestCase {
         let store = StubConfigStore()
         store.global = .ollama()
         store.keys[.anthropic] = "sk-test"
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { _ in false })
+        let catalog = makeCatalog(store: store)
 
         let options = catalog.availableOptions()
         let anthropic = options.first(where: { $0.id == LLMProviderID.anthropic.rawValue })
@@ -48,7 +73,7 @@ final class AskProviderCatalogTests: XCTestCase {
         let store = StubConfigStore()
         store.global = .anthropic(apiKey: "sk-test")
         store.keys[.anthropic] = "sk-test"
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { _ in false })
+        let catalog = makeCatalog(store: store)
 
         let options = catalog.availableOptions()
         let anthropicOverrides = options.filter { $0.id == LLMProviderID.anthropic.rawValue }
@@ -61,7 +86,7 @@ final class AskProviderCatalogTests: XCTestCase {
         let store = StubConfigStore()
         store.global = .ollama()
         // No keys saved for any cloud provider.
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { _ in false })
+        let catalog = makeCatalog(store: store)
 
         let options = catalog.availableOptions()
 
@@ -73,7 +98,7 @@ final class AskProviderCatalogTests: XCTestCase {
         let store = StubConfigStore()
         store.global = .ollama()
         // Resolver claims both claude and codex are installed.
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { _ in true })
+        let catalog = makeCatalog(store: store, cliResolver: { _ in true })
 
         let options = catalog.availableOptions()
         let claude = options.first(where: { $0.id == "cli_\(LocalCLITemplate.claudeCode.rawValue)" })
@@ -90,11 +115,77 @@ final class AskProviderCatalogTests: XCTestCase {
         let store = StubConfigStore()
         store.global = .ollama()
         // Only "claude" resolves; "codex" does not.
-        let catalog = AskProviderCatalog(configStore: store, cliResolver: { $0 == "claude" })
+        let catalog = makeCatalog(store: store, cliResolver: { $0 == "claude" })
 
         let options = catalog.availableOptions()
 
         XCTAssertNotNil(options.first(where: { $0.id == "cli_\(LocalCLITemplate.claudeCode.rawValue)" }))
         XCTAssertNil(options.first(where: { $0.id == "cli_\(LocalCLITemplate.codex.rawValue)" }))
+    }
+
+    func testAppleOnDeviceOfferedWhenAvailable() {
+        let store = StubConfigStore()
+        store.global = .ollama()
+        let catalog = makeCatalog(store: store, appleOnDeviceAvailable: { true })
+
+        let options = catalog.availableOptions()
+        let apple = options.first(where: { $0.id == LLMProviderID.appleOnDevice.rawValue })
+
+        XCTAssertNotNil(apple)
+        XCTAssertEqual(apple?.context?.providerConfig.id, .appleOnDevice)
+    }
+
+    /// Apple On-Device is a choice, never the default: its ~4K-token window
+    /// can't hold a long transcript, so the global config keeps the
+    /// "(default)" label and flag whether or not Apple is offered.
+    func testGlobalConfigStaysTheLabeledDefaultWhenAppleIsOffered() {
+        let store = StubConfigStore()
+        store.global = .ollama()
+        let catalog = makeCatalog(store: store, appleOnDeviceAvailable: { true })
+
+        let options = catalog.availableOptions()
+        let apple = options.first(where: { $0.id == LLMProviderID.appleOnDevice.rawValue })
+        let global = options.first(where: { $0.id == "default" })
+
+        XCTAssertTrue(global?.isDefault == true)
+        XCTAssertEqual(global?.displayName, "Ollama (default)")
+        XCTAssertNotNil(apple)
+        XCTAssertFalse(apple?.isDefault == true)
+        XCTAssertFalse(apple?.displayName.contains("(default)") == true)
+    }
+
+    func testGlobalConfigIsLabeledDefaultWhenAppleUnavailable() {
+        let store = StubConfigStore()
+        store.global = .ollama()
+        let catalog = makeCatalog(store: store, appleOnDeviceAvailable: { false })
+
+        let options = catalog.availableOptions()
+        let global = options.first(where: { $0.id == "default" })
+
+        XCTAssertTrue(global?.isDefault == true)
+        XCTAssertTrue(global?.displayName.contains("(default)") == true)
+    }
+
+    /// If Apple *is* the global provider, the default row already is Apple;
+    /// listing it a second time would be a duplicate.
+    func testAppleIsNotListedTwiceWhenItIsTheGlobalProvider() {
+        let store = StubConfigStore()
+        store.global = .appleOnDevice()
+        let catalog = makeCatalog(store: store, appleOnDeviceAvailable: { true })
+
+        let options = catalog.availableOptions()
+
+        XCTAssertEqual(options.filter { $0.displayName.contains("Apple") }.count, 1)
+        XCTAssertNil(options.first(where: { $0.id == LLMProviderID.appleOnDevice.rawValue }))
+    }
+
+    func testAppleOnDeviceExcludedWhenUnavailable() {
+        let store = StubConfigStore()
+        store.global = .ollama()
+        let catalog = makeCatalog(store: store, appleOnDeviceAvailable: { false })
+
+        let options = catalog.availableOptions()
+
+        XCTAssertNil(options.first(where: { $0.id == LLMProviderID.appleOnDevice.rawValue }))
     }
 }

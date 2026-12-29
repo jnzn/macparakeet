@@ -119,14 +119,22 @@ public actor TransformExecutor {
     /// needs main-thread delivery.
     public func run(
         prompt: String,
+        inferenceSettings: PromptInferenceSettings? = nil,
+        modelOverride: String? = nil,
         replacementMode: SelectionReplacementMode = .replaceSelection,
+        preCaptured: SelectionCaptureResult? = nil,
         onProgress: @escaping @Sendable (TransformProgress) -> Void
     ) async throws -> TransformExecutionResult {
         let start = ContinuousClock.now
 
-        // 1. Capture.
-        onProgress(.capturing)
-        let captured = await captureService.captureSelection()
+        // 1. Capture — or reuse a snapshot taken before the status menu stole focus.
+        let captured: SelectionCaptureResult
+        if let preCaptured {
+            captured = preCaptured
+        } else {
+            onProgress(.capturing)
+            captured = await captureService.captureSelection()
+        }
         do {
             try Task.checkCancellation()
         } catch {
@@ -157,7 +165,12 @@ public actor TransformExecutor {
         let llmStart = ContinuousClock.now
         var accumulated = ""
         do {
-            let stream = llmService.transformStream(text: inputText, prompt: prompt)
+            let stream = llmService.transformStream(
+                text: inputText,
+                prompt: prompt,
+                inferenceSettings: inferenceSettings,
+                modelOverride: modelOverride
+            )
             for try await chunk in stream {
                 try Task.checkCancellation()
                 accumulated += chunk

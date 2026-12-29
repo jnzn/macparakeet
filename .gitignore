@@ -4,11 +4,22 @@ MEMORY.md
 # Private journal (telemetry analyses, postmortems, field notes — agent-only)
 journal/
 
+# Local-only upstream-sync working ledger — which moona3k commits we have
+# ported / skipped / deferred. For us, not the repo.
+docs/upstream-sync.md
+
 # Claude Code
 .claude/
 
+# Codex agent tooling / evidence artifacts
+.codex/
+
+# no-mistakes local evidence artifacts
+.no-mistakes/evidence/
+
 # Xcode
 .build/
+.build-swift6-no-whisper/
 DerivedData/
 /dist/
 *.xcodeproj/xcuserdata/
@@ -17,6 +28,15 @@ DerivedData/
 
 # Swift Package Manager
 .swiftpm/
+
+# PDX Edition — local-only, never commit
+scripts/dev/MacParakeetPDX.p12
+
+# Local-only profile seed (user's real per-app prompts; bundled at build, never committed)
+seeds/*.local.json
+.worktrees/
+*.orig
+default.profraw
 
 # Python
 python/.venv/
@@ -64,6 +84,7 @@ pnpm-debug.log*
 
 # Logs
 *.log
+diagnostics/
 logs/
 
 # Test artifacts
@@ -80,3 +101,16 @@ Assets/local-videos/
 
 # Data recovery
 recup_dir*/
+
+# Phase-0 Cohere latency spike (throwaway)
+spike/
+
+# LLVM coverage artifacts dropped in the working tree by instrumented runs
+*.profraw
+*.profdata
+
+# Local third-party reference checkouts
+/references/
+
+# Local CI evidence (uploaded by GitHub Actions).
+/ci-logs/

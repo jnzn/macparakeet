@@ -17,40 +17,38 @@ struct VocabularyView: View {
         Dictation.ProcessingMode(rawValue: settingsViewModel.processingMode) ?? .raw
     }
 
+    private var selectedInsertionStyle: DictationInsertionStyle {
+        settingsViewModel.dictationInsertionStyle
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignSystem.Spacing.lg) {
                 pageHeader
+                managementSection
+                VocabularyBackupSection(viewModel: backupViewModel)
                 modeSelectionCard
                 voiceReturnCard
-                if selectedMode == .raw {
-                    rawModeCard
-                } else {
+                if selectedMode == .clean {
                     pipelineCard
-                    VocabularyBackupSection(
-                        viewModel: backupViewModel,
-                        wordCount: settingsViewModel.customWordCount,
-                        snippetCount: settingsViewModel.snippetCount
-                    )
                 }
             }
             .padding(DesignSystem.Spacing.lg)
         }
         .background(DesignSystem.Colors.background)
         .sheet(isPresented: $showCustomWords) {
-            settingsViewModel.refreshStats()
-        } content: {
-            CustomWordsView(viewModel: customWordsViewModel)
-                .frame(width: 640, height: 560)
+            CustomWordsView(
+                viewModel: customWordsViewModel,
+                recognitionStatus: settingsViewModel.customVocabularyRecognitionStatus
+            )
+            .frame(width: 640, height: 560)
         }
         .sheet(isPresented: $showTextSnippets) {
-            settingsViewModel.refreshStats()
-        } content: {
             TextSnippetsView(viewModel: textSnippetsViewModel)
                 .frame(width: 640, height: 560)
         }
         .onAppear {
-            settingsViewModel.refreshStats()
+            customWordsViewModel.loadWords()
         }
     }
 
@@ -60,7 +58,7 @@ struct VocabularyView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Vocabulary")
                 .font(DesignSystem.Typography.pageTitle)
-            Text("How your voice becomes text — entirely on your Mac.")
+            Text("Your words, corrections, and shortcuts. Stored on your Mac.")
                 .font(DesignSystem.Typography.bodySmall)
                 .foregroundStyle(.secondary)
         }
@@ -68,11 +66,81 @@ struct VocabularyView: View {
         .padding(.bottom, DesignSystem.Spacing.xs)
     }
 
+    // MARK: - Vocabulary management
+
+    private var managementSection: some View {
+        VStack(spacing: 0) {
+            managementRow(
+                title: "Word corrections",
+                detail: "Fix names and terms that speech recognition gets wrong.",
+                actionTitle: "Manage words",
+                isPrimary: true
+            ) {
+                customWordsViewModel.prepareForPresentation()
+                showCustomWords = true
+            }
+
+            HStack {
+                Text(customWordCountLabel)
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .help(settingsViewModel.customVocabularyRecognitionStatus.detail)
+                Spacer()
+            }
+            .padding(.horizontal, DesignSystem.Spacing.lg)
+            .padding(.bottom, DesignSystem.Spacing.md)
+
+            Divider().padding(.horizontal, DesignSystem.Spacing.lg)
+
+            managementRow(
+                title: "Text snippets",
+                detail: "Expand a spoken phrase into saved text.",
+                actionTitle: "Manage snippets"
+            ) {
+                textSnippetsViewModel.loadSnippets()
+                showTextSnippets = true
+            }
+
+            Text("Word replacements apply in Clean mode and meeting transcripts. Text snippets expand in Clean mode.")
+                .font(DesignSystem.Typography.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, DesignSystem.Spacing.lg)
+                .padding(.bottom, DesignSystem.Spacing.lg)
+        }
+        .vocabGroup()
+    }
+
+    private func managementRow(
+        title: String,
+        detail: String,
+        actionTitle: String,
+        isPrimary: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: DesignSystem.Spacing.lg) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(DesignSystem.Typography.sectionTitle)
+                Text(detail)
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: DesignSystem.Spacing.sm)
+            Button(actionTitle, action: action)
+                .parakeetAction(isPrimary ? .primaryProminent : .secondary)
+                .fixedSize()
+        }
+        .padding(DesignSystem.Spacing.lg)
+    }
+
     // MARK: - Mode Selection
 
     private var modeSelectionCard: some View {
         vocabularyCard(
-            title: "Mode",
+            title: "Processing mode",
             subtitle: "Switch anytime. Takes effect on your next dictation.",
             icon: "slider.horizontal.3"
         ) {
@@ -108,30 +176,23 @@ struct VocabularyView: View {
 
     private var pipelineCard: some View {
         vocabularyCard(
-            title: "Clean Pipeline",
+            title: "Clean processing",
             subtitle: "These steps run in order on every Clean dictation.",
             icon: "list.number"
         ) {
             VStack(spacing: 0) {
-                pipelineStep(
-                    number: 1,
-                    title: "Remove fillers",
-                    detail: "um, uh, umm, uhh",
-                    actionTitle: nil,
-                    action: nil
-                )
+                insertionStyleRow
+
+                dividerLine
+
+                fillerRemovalRow
 
                 dividerLine
 
                 pipelineStep(
                     number: 2,
                     title: "Fix words",
-                    detail: "\(settingsViewModel.customWordCount) custom correction\(settingsViewModel.customWordCount == 1 ? "" : "s")",
-                    actionTitle: "Manage words",
-                    action: {
-                        customWordsViewModel.loadWords()
-                        showCustomWords = true
-                    }
+                    detail: "Apply your enabled word corrections"
                 )
 
                 dividerLine
@@ -139,26 +200,147 @@ struct VocabularyView: View {
                 pipelineStep(
                     number: 3,
                     title: "Expand snippets",
-                    detail: "\(settingsViewModel.snippetCount) phrase snippet\(settingsViewModel.snippetCount == 1 ? "" : "s")",
-                    actionTitle: "Manage snippets",
-                    action: {
-                        textSnippetsViewModel.loadSnippets()
-                        showTextSnippets = true
-                    }
+                    detail: "Replace spoken phrases with your saved text"
                 )
 
                 dividerLine
 
+                spokenPunctuationRow
+
+                dividerLine
+
                 pipelineStep(
-                    number: 4,
-                    title: "Clean whitespace",
-                    detail: "Fixes spacing and punctuation boundaries",
-                    actionTitle: nil,
-                    action: nil
+                    number: 5,
+                    title: "Shape text",
+                    detail: "Spacing, casing, and ending punctuation"
                 )
             }
             .padding(.top, 2)
         }
+    }
+
+    private var customWordCountLabel: String {
+        switch customWordsViewModel.loadState {
+        case .notLoaded:
+            return "Loading saved words…"
+        case .failed:
+            return "Couldn't load saved words. Open Manage words to retry."
+        case .loaded:
+            let count = customWordsViewModel.words.count
+            let countText = count == 1 ? "1 saved word rule" : "\(count) saved word rules"
+            return "\(countText) · \(settingsViewModel.customVocabularyRecognitionStatus.title)"
+        }
+    }
+
+    private var fillerRemovalRow: some View {
+        HStack(alignment: .top, spacing: DesignSystem.Spacing.md) {
+            Text("1")
+                .font(DesignSystem.Typography.caption.weight(.semibold))
+                .foregroundStyle(DesignSystem.Colors.accent)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(DesignSystem.Colors.accent.opacity(0.12))
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Remove fillers")
+                    .font(DesignSystem.Typography.body)
+                Text(settingsViewModel.removeUmFiller ? "uh, um, umm, uhh" : "uh, umm, uhh")
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                Text("Turn off if you dictate Portuguese or German, where um is a real word.")
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: DesignSystem.Spacing.md)
+
+            Toggle("Also remove “um”", isOn: $settingsViewModel.removeUmFiller)
+                .parakeetSwitch()
+                .fixedSize()
+        }
+        .padding(.horizontal, DesignSystem.Spacing.lg)
+        .padding(.vertical, DesignSystem.Spacing.md)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var insertionStyleRow: some View {
+        HStack(alignment: .center, spacing: DesignSystem.Spacing.md) {
+            Image(systemName: "text.cursor")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(DesignSystem.Colors.accent)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(DesignSystem.Colors.accent.opacity(0.12))
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Insertion style")
+                    .font(DesignSystem.Typography.body)
+                Text(selectedInsertionStyle.detail)
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: DesignSystem.Spacing.md)
+
+            VStack(alignment: .trailing, spacing: 6) {
+                Picker("Insertion style", selection: $settingsViewModel.dictationInsertionStyle) {
+                    ForEach(DictationInsertionStyle.allCases, id: \.self) { style in
+                        Text(style.displayTitle).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+
+                Text(selectedInsertionStyle.previewText)
+                    .font(DesignSystem.Typography.caption.monospaced())
+                    .foregroundStyle(DesignSystem.Colors.textSecondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
+                            .fill(DesignSystem.Colors.surfaceElevated)
+                    )
+            }
+        }
+        .padding(.horizontal, DesignSystem.Spacing.lg)
+        .padding(.vertical, DesignSystem.Spacing.md)
+    }
+
+    private var spokenPunctuationRow: some View {
+        HStack(spacing: DesignSystem.Spacing.md) {
+            Text("4")
+                .font(DesignSystem.Typography.caption.weight(.semibold))
+                .foregroundStyle(DesignSystem.Colors.accent)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(DesignSystem.Colors.accent.opacity(0.12))
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Spoken punctuation")
+                    .font(DesignSystem.Typography.body)
+                Text("“question mark” → ? · “literal question mark” keeps the words. Dictation only; file and meeting transcripts stay verbatim.")
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Toggle("Spoken punctuation", isOn: $settingsViewModel.spokenPunctuationEnabled)
+                .toggleStyle(.switch)
+                .labelsHidden()
+        }
+        .padding(.horizontal, DesignSystem.Spacing.lg)
+        .padding(.vertical, DesignSystem.Spacing.md)
     }
 
     // MARK: - Voice Return
@@ -179,17 +361,41 @@ struct VocabularyView: View {
                 }
 
                 if settingsViewModel.voiceReturnEnabled {
-                    VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
-                        Text("Trigger phrase")
+                    VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
+                        Text("Trigger phrases")
                             .font(DesignSystem.Typography.caption)
                             .foregroundStyle(.secondary)
-                        ParakeetTextField(placeholder: "press return", text: $settingsViewModel.voiceReturnTrigger)
-                            .frame(maxWidth: 250)
-                        if settingsViewModel.voiceReturnTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("Enter a trigger phrase to activate Voice Return.")
+
+                        if settingsViewModel.voiceReturnTriggers.isEmpty {
+                            Text("Add at least one trigger phrase to activate Voice Return.")
                                 .font(DesignSystem.Typography.micro)
                                 .foregroundStyle(DesignSystem.Colors.warningAmber)
+                        } else {
+                            VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                                ForEach(Array(settingsViewModel.voiceReturnTriggers.enumerated()), id: \.element) { index, trigger in
+                                    voiceReturnTriggerRow(trigger: trigger, index: index)
+                                }
+                            }
                         }
+
+                        voiceReturnAddRow
+                    }
+
+                    VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+                        Text("Trigger phrase action")
+                            .font(DesignSystem.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("Trigger phrase action", selection: $settingsViewModel.voiceReturnMode) {
+                            ForEach(VoiceReturnMode.allCases, id: \.self) { mode in
+                                Text(mode.displayTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 250)
+                        Text(settingsViewModel.voiceReturnMode.detail)
+                            .font(DesignSystem.Typography.micro)
+                            .foregroundStyle(.secondary)
                     }
 
                     VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
@@ -197,17 +403,32 @@ struct VocabularyView: View {
                             Image(systemName: "info.circle")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                            Text("Say your exact trigger phrase at the end of a dictation to simulate a Return keypress. The trigger must be the last words spoken — if it appears mid-sentence, it's pasted as normal text.")
+                            Text(settingsViewModel.voiceReturnMode == .hold
+                                ? "Every dictation presses Return automatically. Say any listed phrase at the end to hold it for review instead. The trigger must be the last words spoken — if it appears mid-sentence, it's pasted as normal text."
+                                : "Say any listed phrase at the end of a dictation to simulate a Return keypress. The trigger must be the last words spoken — if it appears mid-sentence, it's pasted as normal text.")
                                 .font(DesignSystem.Typography.caption)
                                 .foregroundStyle(.secondary)
                         }
 
-                        let trigger = settingsViewModel.voiceReturnTrigger.isEmpty ? "press return" : settingsViewModel.voiceReturnTrigger
+                        let trigger = settingsViewModel.voiceReturnExampleTrigger
                         VStack(alignment: .leading, spacing: DesignSystem.Spacing.sm) {
-                            exampleRow(input: "git status \(trigger)", result: "Pastes \"git status\" + presses ⏎", fires: true)
-                            exampleRow(input: "\(trigger)", result: "Just presses ⏎ (nothing to paste)", fires: true)
-                            exampleRow(input: "the \(trigger) was broken", result: "Pastes as-is — trigger is mid-sentence", fires: false)
-                            exampleRow(input: "git status", result: "Pastes as-is — no trigger spoken", fires: false)
+                            if settingsViewModel.voiceReturnMode == .hold {
+                                exampleRow(input: "git status", result: "Pastes \"git status\" + presses ⏎ automatically", fires: true)
+                                exampleRow(input: "git status \(trigger)", result: "Pastes \"git status\" — held for review, no ⏎", fires: false)
+                                if let secondaryTrigger = settingsViewModel.voiceReturnTriggers.dropFirst().first {
+                                    exampleRow(input: "git status \(secondaryTrigger)", result: "Also held for review, no ⏎", fires: false)
+                                }
+                                exampleRow(input: "the \(trigger) was broken", result: "Pastes as-is + presses ⏎ — trigger is mid-sentence", fires: true)
+                                exampleRow(input: "\(trigger)", result: "Held for review (nothing to paste, no ⏎)", fires: false)
+                            } else {
+                                exampleRow(input: "git status \(trigger)", result: "Pastes \"git status\" + presses ⏎", fires: true)
+                                exampleRow(input: "\(trigger)", result: "Just presses ⏎ (nothing to paste)", fires: true)
+                                if let secondaryTrigger = settingsViewModel.voiceReturnTriggers.dropFirst().first {
+                                    exampleRow(input: "git status \(secondaryTrigger)", result: "Also presses ⏎", fires: true)
+                                }
+                                exampleRow(input: "the \(trigger) was broken", result: "Pastes as-is — trigger is mid-sentence", fires: false)
+                                exampleRow(input: "git status", result: "Pastes as-is — no trigger spoken", fires: false)
+                            }
                         }
                         .padding(.leading, DesignSystem.Spacing.lg)
                     }
@@ -217,15 +438,65 @@ struct VocabularyView: View {
         }
     }
 
-    private var rawModeCard: some View {
-        vocabularyCard(
-            title: "Raw Mode Active",
-            subtitle: "Text processing is off.",
-            icon: "waveform.badge.exclamationmark"
-        ) {
-            Text("Switch to Clean mode when you want post-processing before paste/export.")
-                .font(DesignSystem.Typography.bodySmall)
+    private func voiceReturnTriggerRow(trigger: String, index: Int) -> some View {
+        HStack(spacing: DesignSystem.Spacing.sm) {
+            Image(systemName: "return")
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text(trigger)
+                .font(DesignSystem.Typography.caption.monospaced())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: DesignSystem.Spacing.sm)
+            DeleteIconButton(
+                helpText: settingsViewModel.voiceReturnTriggers.count > 1
+                    ? "Remove trigger phrase"
+                    : "Voice Return needs at least one trigger phrase",
+                accessibilityName: "Remove \(trigger)"
+            ) {
+                settingsViewModel.deleteVoiceReturnTrigger(at: index)
+            }
+            .disabled(settingsViewModel.voiceReturnTriggers.count <= 1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 360)
+        .background(
+            RoundedRectangle(cornerRadius: DesignSystem.Layout.rowCornerRadius)
+                .fill(DesignSystem.Colors.surfaceElevated)
+        )
+    }
+
+    private var voiceReturnAddRow: some View {
+        VStack(alignment: .leading, spacing: DesignSystem.Spacing.xs) {
+            HStack(spacing: DesignSystem.Spacing.sm) {
+                ParakeetTextField(
+                    placeholder: "Add phrase",
+                    text: $settingsViewModel.voiceReturnNewTrigger,
+                    onSubmit: { settingsViewModel.addVoiceReturnTrigger() }
+                )
+                .frame(maxWidth: 250)
+
+                Button {
+                    settingsViewModel.addVoiceReturnTrigger()
+                } label: {
+                    Label("Add", systemImage: "plus")
+                }
+                .parakeetAction(.secondary)
+                .disabled(
+                    settingsViewModel.voiceReturnNewTrigger
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .isEmpty
+                )
+            }
+
+            if let message = settingsViewModel.voiceReturnErrorMessage {
+                Text(message)
+                    .font(DesignSystem.Typography.micro)
+                    .foregroundStyle(DesignSystem.Colors.warningAmber)
+            }
         }
     }
 
@@ -365,9 +636,7 @@ struct VocabularyView: View {
     private func pipelineStep(
         number: Int,
         title: String,
-        detail: String,
-        actionTitle: String?,
-        action: (() -> Void)?
+        detail: String
     ) -> some View {
         HStack(spacing: DesignSystem.Spacing.md) {
             Text("\(number)")
@@ -389,13 +658,6 @@ struct VocabularyView: View {
 
             Spacer()
 
-            if let actionTitle, let action {
-                Button(actionTitle) {
-                    action()
-                }
-                .font(DesignSystem.Typography.caption.weight(.semibold))
-                .parakeetAction(.secondary)
-            }
         }
         .padding(.horizontal, DesignSystem.Spacing.lg)
         .padding(.vertical, DesignSystem.Spacing.md)

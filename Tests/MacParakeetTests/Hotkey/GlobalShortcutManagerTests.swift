@@ -10,6 +10,37 @@ final class GlobalShortcutManagerTests: XCTestCase {
     private let leftCommandMask = UInt64(NX_DEVICELCMDKEYMASK)
     private let rightCommandMask = UInt64(NX_DEVICERCMDKEYMASK)
 
+    /// Needs Input Monitoring / Accessibility; skipped where tap creation is
+    /// denied (CI). Guards the #1132 leak against the real tap registry.
+    func testStartStopCyclesDoNotAccumulateEventTaps() throws {
+        let manager = GlobalShortcutManager(trigger: .fn)
+        guard manager.start() else {
+            throw XCTSkip("Event tap creation needs Input Monitoring permission")
+        }
+        manager.stop()
+        let baseline = try XCTUnwrap(eventTapCountForThisProcess())
+
+        for _ in 0..<20 {
+            XCTAssertTrue(manager.start())
+            manager.stop()
+        }
+
+        XCTAssertEqual(eventTapCountForThisProcess(), baseline)
+    }
+
+    /// #1142: the filtering tap must not share the UI run loop.
+    func testTapRunsOnEventTapThreadNotMainRunLoop() throws {
+        let manager = GlobalShortcutManager(trigger: .defaultMeetingRecording)
+        guard manager.start() else {
+            throw XCTSkip("Event tap creation needs Input Monitoring permission")
+        }
+        defer { manager.stop() }
+
+        let source = try XCTUnwrap(manager.runLoopSourceForTesting)
+        XCTAssertFalse(CFRunLoopContainsSource(CFRunLoopGetMain(), source, .commonModes))
+        XCTAssertTrue(CFRunLoopContainsSource(EventTapThread.shared.runLoop, source, .commonModes))
+    }
+
     private func sideSpecificFlags(_ masks: UInt64...) -> CGEventFlags {
         CGEventFlags(rawValue: masks.reduce(0, |))
     }
@@ -132,6 +163,110 @@ final class GlobalShortcutManagerTests: XCTestCase {
         )
 
         XCTAssertTrue(swallowed)
+        XCTAssertEqual(triggerCount, 1)
+    }
+
+    func testControlBacktickChordTriggersAndSwallows() {
+        let trigger = HotkeyTrigger.chord(modifiers: ["control"], keyCode: 50)
+        let manager = GlobalShortcutManager(trigger: trigger)
+        var triggerCount = 0
+        manager.onTrigger = { triggerCount += 1 }
+
+        let swallowed = manager.handleChordEventForTesting(
+            type: .keyDown,
+            keyCode: 50,
+            flags: trigger.chordEventFlags
+        )
+
+        XCTAssertTrue(swallowed)
+        XCTAssertEqual(triggerCount, 1)
+    }
+
+    func testFunctionKeyChordTriggersWithPhantomFnFlagBit() {
+        // Hardware F-key events carry NX_SECONDARYFNMASK even when the
+        // physical Fn key is not held. A ⌃F19 chord must still fire.
+        let trigger = HotkeyTrigger.chord(modifiers: ["control"], keyCode: 80)
+        let manager = GlobalShortcutManager(trigger: trigger)
+        var triggerCount = 0
+        manager.onTrigger = { triggerCount += 1 }
+
+        let swallowed = manager.handleChordEventForTesting(
+            type: .keyDown,
+            keyCode: 80,
+            flags: trigger.chordEventFlags | CGEventFlags.maskSecondaryFn.rawValue
+        )
+
+        XCTAssertTrue(swallowed)
+        XCTAssertEqual(triggerCount, 1)
+    }
+
+    func testFunctionKeyChordTriggersWithoutFnFlagBit() {
+        // Synthetic F-key events (Karabiner/QMK remaps) often omit the fn
+        // bit entirely; the clean chord must fire for those too.
+        let trigger = HotkeyTrigger.chord(modifiers: ["control"], keyCode: 80)
+        let manager = GlobalShortcutManager(trigger: trigger)
+        var triggerCount = 0
+        manager.onTrigger = { triggerCount += 1 }
+
+        let swallowed = manager.handleChordEventForTesting(
+            type: .keyDown,
+            keyCode: 80,
+            flags: trigger.chordEventFlags
+        )
+
+        XCTAssertTrue(swallowed)
+        XCTAssertEqual(triggerCount, 1)
+    }
+
+    func testFunctionKeyChordStillRequiresExactRealModifiers() {
+        let trigger = HotkeyTrigger.chord(modifiers: ["control"], keyCode: 80)
+        let manager = GlobalShortcutManager(trigger: trigger)
+        var triggerCount = 0
+        manager.onTrigger = { triggerCount += 1 }
+
+        XCTAssertFalse(
+            manager.handleChordEventForTesting(
+                type: .keyDown,
+                keyCode: 80,
+                flags: CGEventFlags.maskSecondaryFn.rawValue
+            )
+        )
+        XCTAssertFalse(
+            manager.handleChordEventForTesting(
+                type: .keyDown,
+                keyCode: 80,
+                flags: trigger.chordEventFlags
+                    | CGEventFlags.maskShift.rawValue
+                    | CGEventFlags.maskSecondaryFn.rawValue
+            )
+        )
+        XCTAssertEqual(triggerCount, 0)
+    }
+
+    func testFnRequiringFunctionKeyChordStillRequiresFnBit() {
+        // Chords that genuinely include fn (e.g. previously recorded
+        // fn+⌃F19 triggers) keep their exact requirement.
+        let trigger = HotkeyTrigger.chord(modifiers: ["fn", "control"], keyCode: 80)
+        let manager = GlobalShortcutManager(trigger: trigger)
+        var triggerCount = 0
+        manager.onTrigger = { triggerCount += 1 }
+
+        XCTAssertFalse(
+            manager.handleChordEventForTesting(
+                type: .keyDown,
+                keyCode: 80,
+                flags: CGEventFlags.maskControl.rawValue
+            )
+        )
+        XCTAssertEqual(triggerCount, 0)
+
+        XCTAssertTrue(
+            manager.handleChordEventForTesting(
+                type: .keyDown,
+                keyCode: 80,
+                flags: CGEventFlags.maskControl.rawValue | CGEventFlags.maskSecondaryFn.rawValue
+            )
+        )
         XCTAssertEqual(triggerCount, 1)
     }
 

@@ -1,4 +1,5 @@
 import XCTest
+@testable import MacParakeet
 @testable import MacParakeetCore
 @testable import MacParakeetViewModels
 
@@ -171,6 +172,401 @@ final class TranscriptChatViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.inputText, "")
     }
 
+    func testUpdateTranscriptTextPreservesHistoryAndIsUsedOnNextSend() async throws {
+        let transcriptionId = UUID()
+        let conv = ChatConversation(
+            transcriptionId: transcriptionId,
+            title: "Restored",
+            messages: [
+                ChatMessage(role: .user, content: "Question"),
+                ChatMessage(role: .assistant, content: "Answer"),
+            ]
+        )
+        mockConversationRepo.conversations = [conv]
+        viewModel.loadTranscript("Plain transcript", transcriptionId: transcriptionId)
+
+        XCTAssertEqual(viewModel.messages.count, 2)
+        XCTAssertEqual(viewModel.conversations.count, 1)
+
+        viewModel.updateTranscriptText("Rich upgraded context")
+
+        XCTAssertEqual(viewModel.messages.count, 2)
+        XCTAssertEqual(viewModel.messages[0].content, "Question")
+        XCTAssertEqual(viewModel.conversations.count, 1)
+        XCTAssertEqual(viewModel.currentConversation?.id, conv.id)
+        XCTAssertEqual(viewModel.inputText, "")
+
+        mockService.streamTokens = ["ok"]
+        viewModel.inputText = "Follow up"
+        viewModel.sendMessage()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(mockService.lastChatTranscript, "Rich upgraded context")
+        XCTAssertEqual(viewModel.messages.count, 4)
+    }
+
+    func testEditRichContextUpgradeReturnsBeforeBuildCompletes() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "edited.mp3",
+            rawTranscript: "original",
+            cleanTranscript: "edited",
+            status: .completed
+        )
+        var applied: [String] = []
+
+        let task = loader.schedule(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 1
+        ) { _, text in
+            applied.append(text)
+        }
+
+        await builder.waitUntilStarted("edited")
+        XCTAssertTrue(applied.isEmpty, "Scheduling must not synchronously build long rich context.")
+
+        await builder.finish("edited", with: "rich edited context")
+        await task.value
+        XCTAssertEqual(applied, ["rich edited context"])
+    }
+
+    func testRevertRichContextUpgradeRejectsOlderEditCompletion() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcriptionID = UUID()
+        let edited = Transcription(
+            id: transcriptionID,
+            fileName: "edited.mp3",
+            rawTranscript: "original",
+            cleanTranscript: "edited",
+            status: .completed
+        )
+        let reverted = Transcription(
+            id: transcriptionID,
+            fileName: "edited.mp3",
+            rawTranscript: "original",
+            status: .completed
+        )
+        var applied: [String] = []
+
+        let editedTask = loader.schedule(
+            transcription: edited,
+            mode: .richTranscript,
+            contentRevision: 1
+        ) { _, text in
+            applied.append(text)
+        }
+        await builder.waitUntilStarted("edited")
+
+        let revertedTask = loader.schedule(
+            transcription: reverted,
+            mode: .richTranscript,
+            contentRevision: 2
+        ) { _, text in
+            applied.append(text)
+        }
+        await builder.waitUntilStarted("original")
+
+        await builder.finish("original", with: "reverted context")
+        await revertedTask.value
+        await builder.finish("edited", with: "stale edited context")
+        await editedTask.value
+
+        XCTAssertEqual(applied, ["reverted context"])
+    }
+
+    func testPromptActionWaitsForPreparedContextBeforeSubmitting() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "large.mp3",
+            rawTranscript: "ten-thousand-word transcript",
+            status: .completed
+        )
+        var submitted: [String] = []
+
+        let action = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 8,
+            onStale: { XCTFail("An unchanged prompt must not request a retry.") }
+        ) { context in
+            submitted.append(context)
+        }
+
+        await builder.waitUntilStarted("ten-thousand-word transcript")
+        XCTAssertTrue(
+            submitted.isEmpty,
+            "Generate/Regenerate must not submit while rich context is still being prepared."
+        )
+
+        await builder.finish("ten-thousand-word transcript", with: "prepared rich context")
+        await action?.value
+        XCTAssertEqual(submitted, ["prepared rich context"])
+    }
+
+    func testPromptActionCannotSubmitWhenRevisionChangesDuringFormatting() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "meeting.mp3",
+            rawTranscript: "original revision",
+            status: .completed
+        )
+        var currentRevision: UInt64 = 20
+        var submitted: [String] = []
+        var retryNotices = 0
+
+        let action = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 20,
+            isCurrent: { request in
+                request.contentRevision == currentRevision
+            },
+            onStale: { retryNotices += 1 }
+        ) { context in
+            submitted.append(context)
+        }
+        await builder.waitUntilStarted("original revision")
+
+        currentRevision = 21
+        await builder.finish("original revision", with: "stale context")
+        await action?.value
+
+        XCTAssertTrue(
+            submitted.isEmpty,
+            "A transcript changed during formatting must never submit stale context."
+        )
+        XCTAssertEqual(retryNotices, 1)
+        XCTAssertFalse(loader.preparingPromptContext)
+    }
+
+    func testNavigationAllowsNewPromptActionBeforeOldFormatterFinishes() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let oldTranscription = Transcription(
+            fileName: "old.mp3",
+            rawTranscript: "old transcript",
+            status: .completed
+        )
+        let newTranscription = Transcription(
+            fileName: "new.mp3",
+            rawTranscript: "new transcript",
+            status: .completed
+        )
+        var submitted: [String] = []
+        var retryNotices = 0
+        let oldAction = loader.startPromptAction(
+            transcription: oldTranscription,
+            mode: .richTranscript,
+            contentRevision: 1,
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("old transcript")
+
+        // Navigation/disappearance releases action ownership even if the
+        // detached formatter does not cooperate with cancellation.
+        loader.invalidate()
+        XCTAssertFalse(loader.preparingPromptContext)
+        let newAction = loader.startPromptAction(
+            transcription: newTranscription,
+            mode: .richTranscript,
+            contentRevision: 2,
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        guard newAction != nil else {
+            XCTFail("Navigation must admit a prompt action before old formatting completes.")
+            await builder.finish("old transcript", with: "stale context")
+            await oldAction?.value
+            return
+        }
+        await builder.waitUntilStarted("new transcript")
+
+        await builder.finish("old transcript", with: "stale context")
+        await oldAction?.value
+        XCTAssertTrue(submitted.isEmpty, "The old action must not submit after navigation.")
+        XCTAssertTrue(loader.preparingPromptContext, "Old completion must not clear the new action's busy state.")
+        let duplicate = loader.startPromptAction(
+            transcription: newTranscription,
+            mode: .richTranscript,
+            contentRevision: 2,
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        XCTAssertNil(duplicate, "The new action must retain exclusive submission ownership.")
+
+        await builder.finish("new transcript", with: "new context")
+        await newAction?.value
+        await duplicate?.value
+        XCTAssertEqual(submitted, ["new context"])
+        XCTAssertFalse(loader.preparingPromptContext)
+        XCTAssertEqual(retryNotices, 0, "Navigation must not notify the newly selected transcript.")
+    }
+
+    func testDisappearanceRejectsPromptCompletionWithoutReplacementAction() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "closed.mp3",
+            rawTranscript: "closed transcript",
+            status: .completed
+        )
+        var submitted: [String] = []
+        var retryNotices = 0
+        let action = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 1,
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("closed transcript")
+
+        loader.invalidate()
+        XCTAssertFalse(loader.preparingPromptContext)
+        await builder.finish("closed transcript", with: "stale context")
+        await action?.value
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertFalse(loader.preparingPromptContext)
+        XCTAssertEqual(retryNotices, 0)
+    }
+
+    func testPromptModeChangeRejectsInvalidatedPreparationWithRetryNotice() async {
+        let builder = ControlledRichContextBuilder()
+        let plainBuilder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            if mode == .plainTranscript {
+                return await plainBuilder.build(transcription, mode)
+            }
+            return await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "meeting.mp3",
+            rawTranscript: "mode change",
+            status: .completed
+        )
+        var currentMode = TranscriptAIContextMode.richTranscript
+        var submitted: [String] = []
+        var retryNotices = 0
+        let action = loader.startPromptAction(
+            transcription: transcription,
+            mode: currentMode,
+            contentRevision: 1,
+            isCurrent: { $0.mode == currentMode },
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("mode change")
+
+        currentMode = .plainTranscript
+        // A chat refresh supersedes shared formatting, but not prompt ownership.
+        let refresh = loader.schedule(
+            transcription: transcription,
+            mode: currentMode,
+            contentRevision: 1
+        ) { _, _ in }
+        await plainBuilder.waitUntilStarted("mode change")
+        await builder.finish("mode change", with: "old rich context")
+        await action?.value
+        await plainBuilder.finish("mode change", with: "plain context")
+        await refresh.value
+
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertEqual(retryNotices, 1)
+        XCTAssertFalse(loader.preparingPromptContext)
+    }
+
+    func testCancelledPromptPreparationDoesNotShowRetryNotice() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        let transcription = Transcription(
+            fileName: "cancelled.mp3",
+            rawTranscript: "cancelled preparation",
+            status: .completed
+        )
+        var currentRevision: UInt64 = 1
+        var submitted: [String] = []
+        var retryNotices = 0
+        let action = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 1,
+            isCurrent: { $0.contentRevision == currentRevision },
+            onStale: { retryNotices += 1 }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("cancelled preparation")
+
+        action?.cancel()
+        currentRevision = 2
+        await builder.finish("cancelled preparation", with: "stale context")
+        await action?.value
+
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertEqual(retryNotices, 0)
+        XCTAssertFalse(loader.preparingPromptContext)
+    }
+
+    func testReplacementPromptOwnsRetryNoticeOnSameTranscript() async {
+        let builder = ControlledRichContextBuilder()
+        let loader = TranscriptRichContextLoader { transcription, mode in
+            await builder.build(transcription, mode)
+        }
+        var transcription = Transcription(
+            fileName: "replacement.mp3",
+            rawTranscript: "old action",
+            status: .completed
+        )
+        var currentRevision: UInt64 = 1
+        var submitted: [String] = []
+        var retryNotices: [String] = []
+        let oldAction = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 1,
+            isCurrent: { $0.contentRevision == currentRevision },
+            onStale: { retryNotices.append("old") }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("old action")
+
+        loader.invalidate()
+        currentRevision = 2
+        transcription.rawTranscript = "replacement action"
+        let replacement = loader.startPromptAction(
+            transcription: transcription,
+            mode: .richTranscript,
+            contentRevision: 2,
+            isCurrent: { $0.contentRevision == currentRevision },
+            onStale: { retryNotices.append("replacement") }
+        ) { submitted.append($0) }
+        await builder.waitUntilStarted("replacement action")
+
+        await builder.finish("old action", with: "old context")
+        await oldAction?.value
+        XCTAssertTrue(retryNotices.isEmpty)
+        XCTAssertTrue(loader.preparingPromptContext)
+
+        currentRevision = 3
+        await builder.finish("replacement action", with: "replacement context")
+        await replacement?.value
+        XCTAssertTrue(submitted.isEmpty)
+        XCTAssertEqual(retryNotices, ["replacement"])
+        XCTAssertFalse(loader.preparingPromptContext)
+    }
+
     // MARK: - Cancel Streaming
 
     func testCancelStreaming() {
@@ -228,12 +624,209 @@ final class TranscriptChatViewModelTests: XCTestCase {
 
     func testConfigureWithNilServiceStartsDisabled() {
         let vm = TranscriptChatViewModel()
-        vm.configure(llmService: nil, transcriptText: "Transcript", transcriptionRepo: mockRepo, conversationRepo: mockConversationRepo)
+        vm.configure(
+            llmService: nil, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            conversationRepo: mockConversationRepo)
         XCTAssertFalse(vm.canSendMessage)
     }
 
+    func testUnconfirmedModelPublicationDoesNotReportPickerSuccess() throws {
+        let domain = makeIsolatedDefaultsSuite("picker-publication.")
+        let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent(domain).appendingPathComponent(
+            "routes.lock")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer {
+            try? FileManager.default.removeItem(at: lockURL.deletingLastPathComponent())
+        }
+        let keys = InMemoryKeyValueStore()
+        let seed = LLMConfigStore(preferencesDomain: domain, lockURL: lockURL, keychain: keys)
+        try seed.saveConfig(.ollama(model: "old"))
+        // Configure reads metadata and a hydrated discovery config (calls 1,2).
+        // Selection refreshes at 3 and its publication fails at 4.
+        let fault = LLMRouteSynchronizationFault(failingCalls: [4])
+        let store = LLMConfigStore(
+            preferencesDomain: domain, lockURL: lockURL, keychain: keys,
+            synchronizePreferences: { fault.synchronize($0) })
+        viewModel.configure(
+            llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            configStore: store, conversationRepo: mockConversationRepo)
+        var callbacks = 0
+        viewModel.onModelChanged = { callbacks += 1 }
+        viewModel.selectModel("unconfirmed")
+        XCTAssertEqual(callbacks, 0)
+    }
+
+    func testBusyMetadataRefreshRetainsPickerAndDoesNotReportSuccess() {
+        let store = MockLLMConfigStore()
+        store.config = .openai(apiKey: "key", model: "original")
+        viewModel.configure(
+            llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            configStore: store, conversationRepo: mockConversationRepo)
+        var callbacks = 0
+        viewModel.onModelChanged = { callbacks += 1 }
+        store.metadataReadError = NSError(domain: "busy", code: 1)
+        viewModel.selectModel("rejected")
+        XCTAssertTrue(viewModel.canSelectModel)
+        XCTAssertEqual(viewModel.currentModelName, "original")
+        XCTAssertEqual(callbacks, 0)
+        store.metadataReadError = nil
+        viewModel.selectModel("accepted")
+        XCTAssertEqual(viewModel.currentModelName, "accepted")
+        XCTAssertEqual(callbacks, 1)
+    }
+
+    func testResetBetweenPickerCheckAndWriteCannotRetargetDefault() {
+        let store = MockLLMConfigStore()
+        let original = LLMProviderConfig.openai(apiKey: "test", model: "original")
+        store.config = original
+        store.taskOverrides[.analysis] = original
+        viewModel.configure(
+            llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            configStore: store, conversationRepo: mockConversationRepo)
+        var callbacks = 0
+        viewModel.onModelChanged = { callbacks += 1 }
+        store.afterNextTaskOverrideRead = { store.taskOverrides.removeValue(forKey: .analysis) }
+
+        viewModel.selectModel("stale-selection")
+
+        XCTAssertEqual(store.config, original)
+        XCTAssertNil(store.taskOverrides[.analysis])
+        XCTAssertEqual(callbacks, 0)
+        XCTAssertEqual(viewModel.currentModelName, original.modelName)
+    }
+
+    func testStaleAnalysisPickerDoesNotRetargetResetOrChangedRoute() {
+        let original = LLMProviderConfig.openai(apiKey: "test", model: "original-model")
+        let cleanup = LLMProviderConfig.ollama(model: "cleanup-model")
+        let changedEndpoint = LLMProviderConfig(
+            id: original.id, baseURL: URL(string: "https://other.example/v1")!,
+            apiKey: original.apiKey, modelName: original.modelName, isLocal: original.isLocal
+        )
+        // Reset to the identical default must still invalidate an override picker.
+        for replacement in [nil, LLMProviderConfig.ollama(model: "changed-model"), changedEndpoint,
+                            .openai(apiKey: "test", model: "changed-model")] as [LLMProviderConfig?] {
+            let store = MockLLMConfigStore()
+            store.config = original
+            store.taskOverrides[.analysis] = original
+            store.taskOverrides[.cleanup] = cleanup
+            viewModel.configure(llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo, configStore: store, conversationRepo: mockConversationRepo)
+            var callbackCount = 0
+            viewModel.onModelChanged = { callbackCount += 1 }
+            store.taskOverrides[.analysis] = replacement
+
+            viewModel.selectModel("stale-selection")
+
+            XCTAssertEqual(store.config, original)
+            XCTAssertEqual(store.taskOverrides[.analysis], replacement)
+            XCTAssertEqual(store.taskOverrides[.cleanup], cleanup)
+            XCTAssertEqual(viewModel.currentProviderID, (replacement ?? original).id)
+            XCTAssertEqual(viewModel.currentModelName, (replacement ?? original).modelName)
+            XCTAssertEqual(callbackCount, 0)
+        }
+    }
+
+    func testStaleInheritedPickerDoesNotRetargetNewOverride() {
+        let store = MockLLMConfigStore()
+        let original = LLMProviderConfig.openai(apiKey: "test", model: "original-model")
+        store.config = original
+        viewModel.configure(llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo, configStore: store, conversationRepo: mockConversationRepo)
+        store.taskOverrides[.analysis] = original
+        viewModel.selectModel("stale-selection")
+        XCTAssertEqual(store.config, original)
+        XCTAssertEqual(store.taskOverrides[.analysis], original)
+        // Once refreshed, the same picker can update the displayed override.
+        viewModel.selectModel("fresh-selection")
+        XCTAssertEqual(store.config, original)
+        XCTAssertEqual(store.taskOverrides[.analysis]?.modelName, "fresh-selection")
+    }
+
+    func testAnalysisModelPickerUsesAndUpdatesAnalysisRoute() async throws {
+        let store = MockLLMConfigStore()
+        store.config = .openai(apiKey: "test", model: "default-model")
+        store.taskOverrides[.analysis] = .openai(apiKey: "analysis-key", model: "analysis-model")
+        let client = MockLLMClient()
+        client.modelsList = ["discovered-analysis-model"]
+        viewModel.configure(
+            llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            configStore: store, llmClient: client, conversationRepo: mockConversationRepo
+        )
+        try await waitForModelDiscovery {
+            self.viewModel.availableModels.contains("discovered-analysis-model")
+        }
+        XCTAssertEqual(viewModel.currentProviderID, .openai)
+        XCTAssertEqual(viewModel.currentModelName, "analysis-model")
+        XCTAssertEqual(viewModel.availableModels, ["analysis-model", "discovered-analysis-model"])
+        XCTAssertEqual(client.capturedContext?.providerConfig.id, .openai)
+        XCTAssertEqual(client.capturedContext?.providerConfig.apiKey, "analysis-key")
+        viewModel.selectModel("new-analysis-model")
+        XCTAssertEqual(store.config?.modelName, "default-model")
+        XCTAssertEqual(store.taskOverrides[.analysis]?.modelName, "new-analysis-model")
+    }
+
+    func testAnalysisModelDiscoveryDiscardsResultAfterRouteChanges() async throws {
+        let store = MockLLMConfigStore()
+        store.config = .openai(apiKey: "test", model: "default-model")
+        let analysis = LLMProviderConfig.ollama(model: "analysis-model")
+        store.taskOverrides[.analysis] = analysis
+        let client = MockLLMClient()
+        client.modelsList = ["stale-discovered-model"]
+        client.holdListModels = true
+        viewModel.availableModels = []
+        let task = try XCTUnwrap(LLMModelAvailability.refreshPickerModelsTask(
+            for: analysis, llmClient: client, configStore: store, task: .analysis
+        ) { models in
+            self.viewModel.availableModels = models
+        })
+        try await waitForModelDiscovery { client.listModelsCallCount == 1 }
+        store.taskOverrides[.analysis] = .ollama(model: "changed-analysis-model")
+        client.releaseHeldListModels()
+        await task.value
+        XCTAssertEqual(client.listModelsCompletedCount, 1)
+        XCTAssertTrue(viewModel.availableModels.isEmpty)
+    }
+
+    private func waitForModelDiscovery(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for model discovery")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testAnalysisLocalCLIAndAppleRoutesDoNotAllowModelMutation() {
+        for route in [LLMProviderConfig.localCLI(), .appleIntelligence()] {
+            let store = MockLLMConfigStore()
+            store.config = .openai(apiKey: "test", model: "default-model")
+            store.taskOverrides[.analysis] = route
+            viewModel.configure(
+                llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+                configStore: store, conversationRepo: mockConversationRepo
+            )
+            XCTAssertEqual(viewModel.currentProviderID, route.id)
+            viewModel.selectModel("invalid-model")
+            XCTAssertEqual(store.config?.modelName, "default-model")
+            XCTAssertEqual(store.taskOverrides[.analysis], route)
+        }
+    }
+
+    func testAnalysisModelPickerKeepsInheritedRouteInherited() {
+        let store = MockLLMConfigStore()
+        store.config = .openai(apiKey: "test", model: "default-model")
+        viewModel.configure(
+            llmService: mockService, transcriptText: "Transcript", transcriptionRepo: mockRepo,
+            configStore: store, conversationRepo: mockConversationRepo
+        )
+        viewModel.selectModel("new-default-model")
+        XCTAssertEqual(store.config?.modelName, "new-default-model")
+        XCTAssertNil(store.taskOverrides[.analysis])
+    }
+
     func testRefreshModelInfoShowsLocalCLIPresetName() throws {
-        let defaults = UserDefaults(suiteName: "test.chat.localcli.\(UUID().uuidString)")!
+        let suiteName = makeIsolatedDefaultsSuite("test.chat.localcli.")
+        let defaults = UserDefaults(suiteName: suiteName)!
         let cliStore = LocalCLIConfigStore(defaults: defaults)
         try cliStore.save(
             LocalCLIConfig(commandTemplate: "codex exec --skip-git-repo-check --model gpt-5.4-mini")
@@ -259,7 +852,8 @@ final class TranscriptChatViewModelTests: XCTestCase {
     }
 
     func testRefreshModelInfoShowsCustomCLILabel() throws {
-        let defaults = UserDefaults(suiteName: "test.chat.customcli.\(UUID().uuidString)")!
+        let suiteName = makeIsolatedDefaultsSuite("test.chat.customcli.")
+        let defaults = UserDefaults(suiteName: suiteName)!
         let cliStore = LocalCLIConfigStore(defaults: defaults)
         try cliStore.save(LocalCLIConfig(commandTemplate: "python llm_wrapper.py"))
 
@@ -458,7 +1052,8 @@ final class TranscriptChatViewModelTests: XCTestCase {
         try await Task.sleep(nanoseconds: 200_000_000)
 
         let historyUserMessages = mockService.lastChatHistory?.filter { $0.role == .user } ?? []
-        XCTAssertTrue(historyUserMessages.isEmpty, "First message history should be empty — question is passed separately")
+        XCTAssertTrue(
+            historyUserMessages.isEmpty, "First message history should be empty — question is passed separately")
         XCTAssertEqual(mockService.lastChatQuestion, "What happened?")
     }
 
@@ -1010,7 +1605,9 @@ final class TranscriptChatViewModelTests: XCTestCase {
         viewModel.regenerateLastResponse()
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        XCTAssertEqual(mockService.chatCallCount, chatCallsBefore, "Regenerate must not re-issue when tail isn't an assistant turn")
+        XCTAssertEqual(
+            mockService.chatCallCount, chatCallsBefore, "Regenerate must not re-issue when tail isn't an assistant turn"
+        )
         XCTAssertEqual(viewModel.messages.count, 1)
     }
 
@@ -1044,6 +1641,173 @@ final class TranscriptChatViewModelTests: XCTestCase {
         try await Task.sleep(nanoseconds: 200_000_000)
 
         XCTAssertEqual(mockService.lastChatSource, .meetingAsk)
+    }
+
+    // MARK: - Ask provider default
+
+    // Ask/chat surfaces (live meeting Ask and Library transcript chat) answer
+    // with the global default provider until the user picks something else.
+    // Apple On-Device AI is offered in the picker but never chosen for them:
+    // its ~4K-token window can't hold a long transcript, so making it the
+    // silent default failed users mid-conversation.
+
+    func testMeetingAskStaysOnGlobalDefaultEvenWhenAppleIsAvailable() async throws {
+        let meetingVM = TranscriptChatViewModel()
+        meetingVM.markAsMeetingAskSurface()
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        meetingVM.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(meetingVM.selectedAskProviderID, "default")
+        XCTAssertFalse(meetingVM.hasActiveAskOverride)
+    }
+
+    func testTranscriptChatStaysOnGlobalDefaultEvenWhenAppleIsAvailable() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(viewModel.selectedAskProviderID, "default")
+        XCTAssertFalse(viewModel.hasActiveAskOverride)
+    }
+
+    func testAppleIsOfferedInThePickerButNotSelected() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertNotNil(viewModel.askProviderOptions.first { $0.id == LLMProviderID.appleOnDevice.rawValue })
+        XCTAssertEqual(viewModel.selectedAskProviderID, "default")
+    }
+
+    /// The Library's model-name selector describes the persisted global
+    /// provider, so it must be hidden (via hasActiveAskOverride) whenever an
+    /// override like Apple On-Device is what's actually answering — and
+    /// visible again when the user goes back to the global default.
+    func testHasActiveAskOverrideTracksSelection() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(viewModel.hasActiveAskOverride, "the global default is not an override")
+
+        viewModel.selectedAskProviderID = LLMProviderID.appleOnDevice.rawValue
+        XCTAssertTrue(viewModel.hasActiveAskOverride, "an explicit Apple pick is an override")
+
+        viewModel.selectedAskProviderID = "default"
+        XCTAssertFalse(viewModel.hasActiveAskOverride)
+    }
+
+    func testHasActiveAskOverrideFalseWhenAppleUnavailable() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { false }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertNil(viewModel.askProviderOptions.first { $0.id == LLMProviderID.appleOnDevice.rawValue })
+        XCTAssertFalse(viewModel.hasActiveAskOverride)
+    }
+
+    /// A user's explicit Apple pick is not fought back to the default when the
+    /// provider list refreshes (e.g. after the CLI/keychain probe re-runs).
+    func testExplicitApplePickSurvivesARefresh() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+        viewModel.selectedAskProviderID = LLMProviderID.appleOnDevice.rawValue
+
+        viewModel.refreshAskProviders()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(viewModel.selectedAskProviderID, LLMProviderID.appleOnDevice.rawValue)
+    }
+
+    /// If the picked provider stops being offered (Apple Intelligence turned
+    /// off), the selection falls back to the global default rather than
+    /// pointing at a provider that would just fail.
+    func testSelectionFallsBackToDefaultWhenAppleStopsBeingOffered() async throws {
+        let configStore = MockLLMConfigStore()
+        configStore.config = .ollama()
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { true }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+        viewModel.selectedAskProviderID = LLMProviderID.appleOnDevice.rawValue
+
+        viewModel.configure(
+            llmService: mockService,
+            transcriptText: "Test transcript",
+            configStore: configStore,
+            appleOnDeviceAvailable: { false }
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(viewModel.selectedAskProviderID, "default")
+    }
+}
+
+private actor ControlledRichContextBuilder {
+    private var started: Set<String> = []
+    private var startWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var buildContinuations: [String: CheckedContinuation<String, Never>] = [:]
+
+    func build(_ transcription: Transcription, _ mode: TranscriptAIContextMode) async -> String {
+        let key = transcription.cleanTranscript ?? transcription.rawTranscript ?? ""
+        started.insert(key)
+        for waiter in startWaiters.removeValue(forKey: key) ?? [] {
+            waiter.resume()
+        }
+        return await withCheckedContinuation { continuation in
+            buildContinuations[key] = continuation
+        }
+    }
+
+    func waitUntilStarted(_ key: String) async {
+        guard !started.contains(key) else { return }
+        await withCheckedContinuation { continuation in
+            startWaiters[key, default: []].append(continuation)
+        }
+    }
+
+    func finish(_ key: String, with result: String) {
+        buildContinuations.removeValue(forKey: key)?.resume(returning: result)
     }
 }
 

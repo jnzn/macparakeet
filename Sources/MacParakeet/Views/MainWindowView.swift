@@ -5,9 +5,12 @@ import MacParakeetViewModels
 enum SidebarItem: String, CaseIterable, Identifiable {
     case transcribe = "Transcribe"
     case library = "Library"
+    case ask = "Ask"
+    case sharedPages = "Shared pages"
     case dictations = "Dictations"
     case meetings = "Meetings"
     case transforms = "Transforms"
+    case appProfiles = "App Profiles"
     case vocabulary = "Vocabulary"
     case feedback = "Feedback"
     case settings = "Settings"
@@ -19,8 +22,11 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .transcribe: return "waveform"
         case .meetings: return "person.2.wave.2"
         case .library: return "square.grid.2x2"
+        case .ask: return "text.bubble"
+        case .sharedPages: return "link"
         case .dictations: return "clock.arrow.circlepath"
         case .transforms: return "wand.and.stars"
+        case .appProfiles: return "person.crop.rectangle.stack"
         case .vocabulary: return "book.fill"
         case .feedback: return "bubble.left.and.text.bubble.right"
         case .settings: return "gearshape"
@@ -31,17 +37,22 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     /// universal archive; Meetings is the workflow space for live/upcoming
     /// and saved meeting work.
     static var primaryItems: [SidebarItem] {
-        var items: [SidebarItem] = [.transcribe, .library, .dictations]
+        var items: [SidebarItem] = [.transcribe, .library]
+        if AppFeatures.isAskWorkspaceAvailable() { items.append(.ask) }
+        items.append(.dictations)
         if AppFeatures.meetingRecordingEnabled {
             items.append(.meetings)
         }
+        if AppFeatures.isShareLinksAvailable() { items.append(.sharedPages) }
         return items
     }
 
     /// Configuration and support items. Transforms (ADR-022) is inserted
     /// here at runtime when `AppFeatures.transformsEnabled == true`.
+    /// Transcript prompts are managed from Library and completed transcripts;
+    /// Live Ask questions are managed from Meetings.
     static var configItems: [SidebarItem] {
-        var items: [SidebarItem] = [.vocabulary, .feedback, .settings]
+        var items: [SidebarItem] = [.vocabulary, .appProfiles, .feedback, .settings]
         if AppFeatures.transformsEnabled {
             items.insert(.transforms, at: 0)
         }
@@ -51,12 +62,15 @@ enum SidebarItem: String, CaseIterable, Identifiable {
 
 struct MainWindowView: View {
     @Bindable var state: MainWindowState
+    @State private var showGlobalCancelConfirmation = false
+    @State private var showingPromptLibrary = false
+    @State private var askHandoffError: String?
 
     let transcriptionViewModel: TranscriptionViewModel
     let historyViewModel: DictationHistoryViewModel
     let settingsViewModel: SettingsViewModel
     let llmSettingsViewModel: LLMSettingsViewModel
-    let aiAssistantSettingsViewModel: AIAssistantSettingsViewModel
+    let voiceProfilesViewModel: VoiceProfilesViewModel
     let chatViewModel: TranscriptChatViewModel
     let promptResultsViewModel: PromptResultsViewModel
     let promptsViewModel: PromptsViewModel
@@ -65,10 +79,16 @@ struct MainWindowView: View {
     let textSnippetsViewModel: TextSnippetsViewModel
     let vocabularyBackupViewModel: VocabularyBackupViewModel
     let feedbackViewModel: FeedbackViewModel
+    let appProfilesViewModel: AppProfilesViewModel
     let libraryViewModel: TranscriptionLibraryViewModel
+    let askWorkspaceViewModel: AskWorkspaceViewModel
     let meetingsWorkspaceViewModel: MeetingsWorkspaceViewModel
     let meetingPillViewModel: MeetingRecordingPillViewModel
+    let meetingSplitViewModel: MeetingSplitViewModel
+    let meetingImportViewModel: MeetingImportViewModel
+    let shareManagementViewModel: ShareManagementViewModel?
     let onRecordMeeting: () -> Void
+    let onOpenAskSource: (UUID) -> Void
     let onRecordMeetingFromWorkspace: () -> Void
     let onRecordVoiceMemo: () -> Void
     let onPauseToggleMeeting: (() -> Void)?
@@ -84,6 +104,8 @@ struct MainWindowView: View {
                         ForEach(SidebarItem.primaryItems) { item in
                             SidebarItemLabel(item: item)
                                 .tag(item)
+                                .accessibilityIdentifier("sidebar-\(item.rawValue)")
+                                .accessibilityAction { state.selectedItem = item }
                         }
                     }
 
@@ -107,6 +129,7 @@ struct MainWindowView: View {
                             promptResultsViewModel: promptResultsViewModel,
                             promptsViewModel: promptsViewModel,
                             meetingPillViewModel: meetingPillViewModel,
+                            meetingsWorkspaceViewModel: meetingsWorkspaceViewModel,
                             meetingPermissionState: meetingPermissionState,
                             showingProgressDetail: $state.showingProgressDetail,
                             onRecordMeeting: onRecordMeeting,
@@ -117,12 +140,14 @@ struct MainWindowView: View {
                     case .meetings:
                         MeetingsView(
                             viewModel: meetingsWorkspaceViewModel,
+                            meetingSplitViewModel: meetingSplitViewModel,
+                            meetingImportViewModel: meetingImportViewModel,
                             onRecordMeeting: {
                                 onRecordMeetingFromWorkspace()
                             },
                             onPauseToggleMeeting: onPauseToggleMeeting,
                             onOpenCalendarSettings: {
-                                state.navigateToSettings(tab: .modes)
+                                state.navigateToSettings(tab: .capture, anchor: "meeting")
                             },
                             onOpenAISettings: {
                                 state.navigateToSettings(tab: .ai)
@@ -131,8 +156,10 @@ struct MainWindowView: View {
                                 settingsViewModel.requestPendingMeetingRecovery()
                             },
                             onSelectMeeting: { transcription in
-                                transcriptionViewModel.currentTranscription = transcription
-                                state.navigateToTranscription(from: .meetings)
+                                state.openTranscription(from: .meetings, in: transcriptionViewModel) {
+                                    await meetingsWorkspaceViewModel.recentMeetingsViewModel.loadForOpening(
+                                        transcription)
+                                }
                             }
                         )
                     case .library:
@@ -143,6 +170,8 @@ struct MainWindowView: View {
                                 chatViewModel: chatViewModel,
                                 promptResultsViewModel: promptResultsViewModel,
                                 promptsViewModel: promptsViewModel,
+                                meetingClassificationViewModel: libraryViewModel.meetingClassificationViewModel,
+                                meetingSplitViewModel: meetingSplitViewModel,
                                 onBack: {
                                     transcriptionViewModel.showInputPortal()
                                 },
@@ -150,8 +179,12 @@ struct MainWindowView: View {
                                     transcriptionViewModel.showInputPortal()
                                     state.selectedItem = .transcribe
                                 },
-                                onRetranscribe: { original, speechEngineOverride in
-                                    transcriptionViewModel.retranscribe(original, speechEngineOverride: speechEngineOverride)
+                                onRetranscribe: { original, speechEngineOverride, speakerSelection in
+                                    transcriptionViewModel.retranscribe(
+                                        original,
+                                        speechEngineOverride: speechEngineOverride,
+                                        speakerSelection: speakerSelection
+                                    )
                                 },
                                 onSetUpAI: {
                                     state.navigateToSettings(tab: .ai)
@@ -160,17 +193,53 @@ struct MainWindowView: View {
                         } else {
                             TranscriptionLibraryView(
                                 viewModel: libraryViewModel,
+                                meetingSplitViewModel: meetingSplitViewModel,
                                 primaryActionTitle: "New Transcription",
                                 onPrimaryAction: {
                                     transcriptionViewModel.showInputPortal()
                                     state.selectedItem = .transcribe
+                                },
+                                onManagePrompts: {
+                                    showingPromptLibrary = true
+                                },
+                                onAskSelected: { ids in
+                                    guard AppFeatures.isAskWorkspaceAvailable() else { return }
+                                    let destinationBeforeHandoff = state.selectedItem
+                                    Task {
+                                        let accepted = await askWorkspaceViewModel.startFromLibrary(sourceIDs: ids)
+                                        guard state.selectedItem == destinationBeforeHandoff else { return }
+                                        if accepted {
+                                            state.navigateToAsk()
+                                        } else {
+                                            askHandoffError =
+                                                askWorkspaceViewModel.errorMessage
+                                                ?? "The selected recordings could not be opened in Ask."
+                                        }
+                                    }
+                                },
+                                onReviewAskConversations: {
+                                    state.navigateToAsk()
                                 }
                             ) { transcription in
-                                transcriptionViewModel.currentTranscription = transcription
+                                state.openTranscription(from: .library, in: transcriptionViewModel) {
+                                    await libraryViewModel.loadForOpening(transcription)
+                                }
                             }
+                        }
+                    case .ask:
+                        if AppFeatures.isAskWorkspaceAvailable() {
+                            AskWorkspaceView(
+                                model: askWorkspaceViewModel,
+                                onOpenAISettings: { state.navigateToSettings(tab: .ai) },
+                                onOpenSource: onOpenAskSource
+                            )
                         }
                     case .dictations:
                         DictationHistoryView(viewModel: historyViewModel)
+                    case .sharedPages:
+                        if let sharing = shareManagementViewModel {
+                            SharedSharesView(model: sharing) { state.selectedItem = .library }
+                        }
                     case .transforms:
                         TransformsView(
                             viewModel: transformsViewModel,
@@ -192,7 +261,8 @@ struct MainWindowView: View {
                                     Task {
                                         if await transformsViewModel.save(prompt) {
                                             state.isCreatingTransform = false
-                                            NotificationCenter.default.post(name: .transformsBindingsChanged, object: nil)
+                                            NotificationCenter.default.post(
+                                                name: .transformsBindingsChanged, object: nil)
                                         }
                                     }
                                 },
@@ -210,26 +280,31 @@ struct MainWindowView: View {
                                     Task {
                                         if await transformsViewModel.save(prompt) {
                                             state.editingTransform = nil
-                                            NotificationCenter.default.post(name: .transformsBindingsChanged, object: nil)
+                                            NotificationCenter.default.post(
+                                                name: .transformsBindingsChanged, object: nil)
                                         }
                                     }
                                 },
                                 onCancel: { state.editingTransform = nil },
-                                onReset: transform.isBuiltIn ? {
-                                    Task {
-                                        if await transformsViewModel.resetBuiltIn(
-                                            transform,
-                                            reservedHotkeys: transformReservedHotkeys
-                                        ) {
-                                            state.editingTransform = nil
-                                            NotificationCenter.default.post(name: .transformsBindingsChanged, object: nil)
-                                        } else {
-                                            state.editingTransform = nil
+                                onReset: transform.isBuiltIn
+                                    ? {
+                                        Task {
+                                            if await transformsViewModel.resetBuiltIn(
+                                                transform,
+                                                reservedHotkeys: transformReservedHotkeys
+                                            ) {
+                                                state.editingTransform = nil
+                                                NotificationCenter.default.post(
+                                                    name: .transformsBindingsChanged, object: nil)
+                                            } else {
+                                                state.editingTransform = nil
+                                            }
                                         }
-                                    }
-                                } : nil
+                                    } : nil
                             )
                         }
+                    case .appProfiles:
+                        AppProfilesView(viewModel: appProfilesViewModel)
                     case .vocabulary:
                         VocabularyView(
                             settingsViewModel: settingsViewModel,
@@ -243,9 +318,10 @@ struct MainWindowView: View {
                         SettingsView(
                             viewModel: settingsViewModel,
                             llmSettingsViewModel: llmSettingsViewModel,
-                            aiAssistantSettingsViewModel: aiAssistantSettingsViewModel,
+                            voiceProfilesViewModel: voiceProfilesViewModel,
                             transformHotkeys: transformsViewModel.transforms,
                             requestedTab: state.requestedSettingsTab,
+                            requestedAnchor: state.requestedSettingsAnchor,
                             requestedTabRevision: state.requestedSettingsTabRevision,
                             onRequestedTabConsumed: {
                                 state.consumeRequestedSettingsTab()
@@ -264,6 +340,45 @@ struct MainWindowView: View {
             minWidth: 860,
             minHeight: DesignSystem.Layout.windowMinHeight
         )
+        .environment(\.shareManagement, shareManagementViewModel)
+        // Presented from the window root, not the Library list: a finishing
+        // transcription or menu navigation replaces the list while the sheet
+        // may hold an unsaved prompt edit.
+        .sheet(
+            isPresented: $showingPromptLibrary,
+            onDismiss: {
+                promptsViewModel.editingPrompt = nil
+                promptResultsViewModel.loadVisiblePrompts()
+            }
+        ) {
+            PromptLibraryView(viewModel: promptsViewModel)
+        }
+        .sheet(item: Binding(get: { shareManagementViewModel?.draft }, set: { shareManagementViewModel?.draft = $0 })) {
+            draft in
+            if let sharing = shareManagementViewModel {
+                ShareTranscriptSheet(draft: draft, management: sharing)
+                    .onDisappear { Task { await sharing.refresh() } }
+            }
+        }
+        .alert(
+            "Could not open Ask",
+            isPresented: Binding(
+                get: { askHandoffError != nil },
+                set: { if !$0 { askHandoffError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { askHandoffError = nil }
+        } message: {
+            Text(askHandoffError ?? "")
+        }
+        .alert("Cancel All Transcriptions?", isPresented: $showGlobalCancelConfirmation) {
+            Button("Cancel All", role: .destructive) {
+                transcriptionViewModel.cancelBatch()
+            }
+            Button("Continue", role: .cancel) {}
+        } message: {
+            Text("This stops the remaining files in the batch. Files already transcribed are kept in your Library.")
+        }
         .onChange(of: transcriptionViewModel.isTranscribing) { _, isTranscribing in
             if !isTranscribing {
                 state.showingProgressDetail = false
@@ -274,11 +389,22 @@ struct MainWindowView: View {
                 state.selectedItem = .library
             }
         }
+        .onChange(of: state.selectedItem) { _, newItem in
+            // Bulk-selection mode is a History-only affordance living on a
+            // process-lifetime singleton, so tear it down at the navigation
+            // boundary when the user leaves the Dictations section. Handled here
+            // rather than via `DictationHistoryView.onDisappear`, which can fire
+            // on transient macOS view-lifecycle events and reset an active
+            // selection mid-browse.
+            if newItem != .dictations {
+                historyViewModel.exitBulkSelection()
+            }
+        }
     }
 
     /// Show the global bottom bar when transcribing on any tab except Transcribe (which has its own detailed view)
     private var showGlobalProgressBar: Bool {
-        transcriptionViewModel.isTranscribing
+        (transcriptionViewModel.isTranscribing || transcriptionViewModel.isBatchActive)
             && state.selectedItem != .transcribe
     }
 
@@ -294,11 +420,26 @@ struct MainWindowView: View {
                 trigger: settingsViewModel.pushToTalkHotkeyTrigger,
                 conflictMode: .bareModifierDictation
             ),
-            TransformShortcutReservedHotkey(name: "file transcription", trigger: settingsViewModel.fileTranscriptionHotkeyTrigger),
-            TransformShortcutReservedHotkey(name: "YouTube transcription", trigger: settingsViewModel.youtubeTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "additional hands-free shortcut", trigger: settingsViewModel.alternateHandsFreeHotkeyTrigger,
+                conflictMode: .bareModifierDictation),
+            TransformShortcutReservedHotkey(
+                name: "additional push-to-talk shortcut", trigger: settingsViewModel.alternatePushToTalkHotkeyTrigger,
+                conflictMode: .bareModifierDictation),
+            TransformShortcutReservedHotkey(
+                name: "file transcription", trigger: settingsViewModel.fileTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "video URL transcription", trigger: settingsViewModel.youtubeTranscriptionHotkeyTrigger),
+            TransformShortcutReservedHotkey(
+                name: "AI-polished dictation",
+                trigger: settingsViewModel.dictationAIPolishHotkeyTrigger,
+                conflictMode: .bareModifierDictation
+            ),
         ]
         if AppFeatures.meetingRecordingEnabled {
-            reserved.append(TransformShortcutReservedHotkey(name: "meeting recording", trigger: settingsViewModel.meetingHotkeyTrigger))
+            reserved.append(
+                TransformShortcutReservedHotkey(
+                    name: "meeting recording", trigger: settingsViewModel.meetingHotkeyTrigger))
         }
         return reserved.filter { !$0.trigger.isDisabled }
     }
@@ -331,10 +472,14 @@ struct MainWindowView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(transcriptionViewModel.progressHeadline)
-                        .font(DesignSystem.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Text(
+                        transcriptionViewModel.isBatchActive
+                            ? transcriptionViewModel.batchStatusHeadline
+                            : transcriptionViewModel.progressHeadline
+                    )
+                    .font(DesignSystem.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                     Text("\u{00B7}")
                         .foregroundStyle(.tertiary)
@@ -363,21 +508,38 @@ struct MainWindowView: View {
 
             Spacer()
 
-            Button {
-                transcriptionViewModel.currentTranscription = nil
-                state.selectedItem = .transcribe
-            } label: {
-                Text("View")
-                    .font(DesignSystem.Typography.caption.weight(.semibold))
-                    .foregroundStyle(DesignSystem.Colors.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: DesignSystem.Layout.buttonCornerRadius)
-                            .fill(DesignSystem.Colors.accent.opacity(0.1))
-                    )
+            if transcriptionViewModel.isBatchActive {
+                Button {
+                    showGlobalCancelConfirmation = true
+                } label: {
+                    Text("Cancel all")
+                        .font(DesignSystem.Typography.caption.weight(.semibold))
+                        .foregroundStyle(DesignSystem.Colors.errorRed)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignSystem.Layout.buttonCornerRadius)
+                                .fill(DesignSystem.Colors.errorRed.opacity(0.1))
+                        )
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    transcriptionViewModel.currentTranscription = nil
+                    state.selectedItem = .transcribe
+                } label: {
+                    Text("View")
+                        .font(DesignSystem.Typography.caption.weight(.semibold))
+                        .foregroundStyle(DesignSystem.Colors.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: DesignSystem.Layout.buttonCornerRadius)
+                                .fill(DesignSystem.Colors.accent.opacity(0.1))
+                        )
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, DesignSystem.Spacing.lg)
         .padding(.vertical, DesignSystem.Spacing.sm)

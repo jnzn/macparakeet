@@ -5,14 +5,34 @@ import MacParakeetViewModels
 @MainActor
 @Observable
 final class MainWindowState {
-    var selectedItem: SidebarItem = .transcribe
+    private let askWorkspaceAvailable: Bool
+    private var navigationRevision: UInt64 = 0
+    private var latestTranscriptionOpen: UUID?
+
+    var selectedItem: SidebarItem = .transcribe {
+        didSet {
+            if selectedItem == .ask, !askWorkspaceAvailable {
+                selectedItem = .library
+            }
+            if selectedItem != oldValue {
+                navigationRevision &+= 1
+            }
+        }
+    }
+
     var requestedSettingsTab: SettingsTab?
+    var requestedSettingsAnchor: String?
     var requestedSettingsTabRevision = 0
     var showingProgressDetail = false
 
-    func navigateToSettings(tab: SettingsTab? = nil) {
+    init(askWorkspaceAvailable: Bool = AppFeatures.isAskWorkspaceAvailable()) {
+        self.askWorkspaceAvailable = askWorkspaceAvailable
+    }
+
+    func navigateToSettings(tab: SettingsTab? = nil, anchor: String? = nil) {
         requestedSettingsTab = tab
-        if tab != nil {
+        requestedSettingsAnchor = anchor
+        if tab != nil || anchor != nil {
             requestedSettingsTabRevision += 1
         }
         selectedItem = .settings
@@ -20,6 +40,39 @@ final class MainWindowState {
 
     func navigate(to item: SidebarItem) {
         selectedItem = item
+    }
+
+    func navigateToAsk() {
+        selectedItem = .ask
+    }
+
+    /// Capture the user's intent before scheduling the load. Library and
+    /// Meetings share this boundary so a newer open, selection, or navigation
+    /// invalidates an older fetch, including leaving and returning to a tab.
+    @discardableResult
+    func openTranscription(
+        from tab: SidebarItem,
+        in viewModel: TranscriptionViewModel,
+        load: @escaping @MainActor () async -> Transcription?
+    ) -> Task<Bool, Never> {
+        let requestID = UUID()
+        latestTranscriptionOpen = requestID
+        let navigation = navigationRevision
+        let selection = viewModel.currentTranscriptionRevision
+        return Task {
+            let isCurrent = {
+                !Task.isCancelled
+                    && self.latestTranscriptionOpen == requestID
+                    && self.navigationRevision == navigation
+                    && self.selectedItem == tab
+                    && viewModel.currentTranscriptionRevision == selection
+            }
+            guard isCurrent(), let stored = await load(), isCurrent()
+            else { return false }
+            viewModel.currentTranscription = stored
+            navigateToTranscription(from: tab)
+            return true
+        }
     }
 
     func startNewTranscription() {
@@ -35,6 +88,7 @@ final class MainWindowState {
 
     func consumeRequestedSettingsTab() {
         requestedSettingsTab = nil
+        requestedSettingsAnchor = nil
     }
 
     /// Transforms tab — pending sheet state (ADR-022). When non-nil the

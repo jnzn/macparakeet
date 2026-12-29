@@ -97,6 +97,149 @@ final class VocabCommandTests: XCTestCase {
         XCTAssertTrue(schema.json)
     }
 
+    func testVocabWordsRecognitionBoostingStatusLineUsesCapabilityRegistry() {
+        let suiteName = makeIsolatedDefaultsSuite("macparakeet-vocab-cli-defaults-")
+        let defaults = UserDefaults(suiteName: suiteName)!
+
+        SpeechEnginePreference.parakeet.save(to: defaults)
+        SpeechEnginePreference.saveParakeetModelVariant(.v3, defaults: defaults)
+        XCTAssertTrue(
+            VocabWordsCommand.recognitionBoostingStatusLine(defaults: defaults)
+                .contains("Recognition boosting is paused")
+        )
+
+        defaults.set(
+            true,
+            forKey: UserDefaultsAppRuntimePreferences.customVocabularyRecognitionBoostingEnabledKey
+        )
+        XCTAssertTrue(
+            VocabWordsCommand.recognitionBoostingStatusLine(defaults: defaults)
+                .contains("Recognition boosting on")
+        )
+
+        defaults.removeObject(
+            forKey: UserDefaultsAppRuntimePreferences.customVocabularyRecognitionBoostingEnabledKey
+        )
+        SpeechEnginePreference.saveParakeetModelVariant(.unified, defaults: defaults)
+        let unifiedLine = VocabWordsCommand.recognitionBoostingStatusLine(defaults: defaults)
+        XCTAssertTrue(unifiedLine.contains("Clean corrections only"))
+        XCTAssertTrue(unifiedLine.contains("Parakeet English (Unified)"))
+
+        SpeechEnginePreference.cohere.save(to: defaults)
+        let cohereLine = VocabWordsCommand.recognitionBoostingStatusLine(defaults: defaults)
+        XCTAssertTrue(cohereLine.contains("Clean corrections only"))
+        XCTAssertTrue(cohereLine.contains("Cohere"))
+    }
+
+    func testVocabWordsListDisplaysBlankReplacementAsAnchor() async throws {
+        let manager = try DatabaseManager(path: dbPath)
+        let repo = CustomWordRepository(dbQueue: manager.dbQueue)
+        let word = CustomWord(word: "MacParakeet", replacement: "  ")
+        try repo.save(word)
+
+        let cmd = try VocabWordsCommand.ListWords.parse([
+            "--database", dbPath,
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        XCTAssertTrue(output.contains("[+] MacParakeet (anchor)"))
+        XCTAssertFalse(output.contains("MacParakeet ->"))
+    }
+
+    func testVocabWordsAddJSONReturnsSavedID() async throws {
+        let cmd = try VocabWordsCommand.AddWord.parse([
+            "MacParakeet",
+            "--database", dbPath,
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        let word = try XCTUnwrap(decoded["word"] as? [String: Any])
+        XCTAssertEqual(word["word"] as? String, "MacParakeet")
+        XCTAssertNotNil(word["id"] as? String)
+        let manager = try DatabaseManager(path: dbPath)
+        let saved = try CustomWordRepository(dbQueue: manager.dbQueue).fetchAll()
+        XCTAssertEqual(saved.map(\.word), ["MacParakeet"])
+    }
+
+    func testVocabSnippetsAddJSONReturnsSavedID() async throws {
+        let cmd = try VocabSnippetsCommand.AddSnippet.parse([
+            "my signature",
+            "Best,\nDana",
+            "--database", dbPath,
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        let snippet = try XCTUnwrap(decoded["snippet"] as? [String: Any])
+        XCTAssertEqual(snippet["trigger"] as? String, "my signature")
+        XCTAssertNotNil(snippet["id"] as? String)
+    }
+
+    func testVocabWordsSetTogglesEnabledState() async throws {
+        let manager = try DatabaseManager(path: dbPath)
+        let repo = CustomWordRepository(dbQueue: manager.dbQueue)
+        let word = CustomWord(word: "k8s", replacement: "Kubernetes", isEnabled: true)
+        try repo.save(word)
+
+        let cmd = try VocabWordsCommand.SetWord.parse([
+            String(word.id.uuidString.prefix(8)),
+            "--disabled",
+            "--database", dbPath,
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        let updated = try XCTUnwrap(try repo.fetch(id: word.id))
+        XCTAssertFalse(updated.isEnabled)
+        XCTAssertGreaterThan(updated.updatedAt, word.updatedAt)
+    }
+
+    func testVocabWordsSetRequiresOneStateFlag() {
+        XCTAssertThrowsError(try VocabWordsCommand.SetWord.parse(["abcd"]))
+        XCTAssertThrowsError(try VocabWordsCommand.SetWord.parse(["abcd", "--enabled", "--disabled"]))
+    }
+
+    func testVocabSnippetsEditNoopWithJSONEmitsFailureEnvelope() async throws {
+        let cmd = try VocabSnippetsCommand.EditSnippet.parse([
+            "abcd",
+            "--database", dbPath,
+            "--json",
+        ])
+
+        var thrownError: Error?
+        let output = try await capturingStdout {
+            do {
+                try await cmd.run()
+            } catch {
+                thrownError = error
+            }
+        }
+
+        let error = try XCTUnwrap(thrownError)
+        XCTAssertTrue(error is CLIJSONEnvelopeExit)
+        XCTAssertEqual(CLI.normalizedExitCode(for: error), cliValidationMisuseExitCode)
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, false)
+        XCTAssertEqual(decoded["errorType"] as? String, "validation")
+        XCTAssertTrue((decoded["error"] as? String)?.contains("--trigger") == true)
+    }
+
     func testVocabSnippetsEditUpdatesExistingSnippet() async throws {
         let manager = try DatabaseManager(path: dbPath)
         let repo = TextSnippetRepository(dbQueue: manager.dbQueue)
@@ -132,6 +275,36 @@ final class VocabCommandTests: XCTestCase {
         XCTAssertGreaterThan(updated.updatedAt, createdAt)
     }
 
+    func testVocabSnippetsEditCanToggleEnabledOnly() async throws {
+        let manager = try DatabaseManager(path: dbPath)
+        let repo = TextSnippetRepository(dbQueue: manager.dbQueue)
+        let snippet = TextSnippet(trigger: "my sig", expansion: "Original", isEnabled: false)
+        try repo.save(snippet)
+
+        let cmd = try VocabSnippetsCommand.EditSnippet.parse([
+            String(snippet.id.uuidString.prefix(8)),
+            "--enabled",
+            "--database", dbPath,
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        let updated = try XCTUnwrap(try repo.fetch(id: snippet.id))
+        XCTAssertTrue(updated.isEnabled)
+        XCTAssertEqual(updated.trigger, "my sig")
+        XCTAssertEqual(updated.expansion, "Original")
+    }
+
+    func testVocabSnippetsEditRejectsContradictoryEnabledFlags() {
+        XCTAssertThrowsError(
+            try VocabSnippetsCommand.EditSnippet.parse(["abcd", "--enabled", "--disabled"])
+        )
+    }
+
     func testVocabSnippetsEditRejectsShortIDPrefix() async throws {
         let manager = try DatabaseManager(path: dbPath)
         let repo = TextSnippetRepository(dbQueue: manager.dbQueue)
@@ -154,7 +327,29 @@ final class VocabCommandTests: XCTestCase {
         }
     }
 
-    func testVocabSnippetsDeletePreservesLegacyShortPrefixLookup() async throws {
+    func testVocabWordsDeleteJSONReportsDeletedID() async throws {
+        let manager = try DatabaseManager(path: dbPath)
+        let repo = CustomWordRepository(dbQueue: manager.dbQueue)
+        let word = CustomWord(word: "k8s", replacement: "Kubernetes")
+        try repo.save(word)
+
+        let cmd = try VocabWordsCommand.DeleteWord.parse([
+            String(word.id.uuidString.prefix(8)),
+            "--database", dbPath,
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        XCTAssertEqual(decoded["id"] as? String, word.id.uuidString)
+        XCTAssertEqual(decoded["label"] as? String, "k8s")
+        XCTAssertNil(try repo.fetch(id: word.id))
+    }
+
+    func testVocabSnippetsDeleteRejectsShortPrefix() async throws {
         let manager = try DatabaseManager(path: dbPath)
         let repo = TextSnippetRepository(dbQueue: manager.dbQueue)
         let snippet = TextSnippet(
@@ -174,13 +369,40 @@ final class VocabCommandTests: XCTestCase {
             "a",
             "--database", dbPath,
         ])
+
+        do {
+            try await cmd.run()
+            XCTFail("Expected short ID prefix to be rejected")
+        } catch is ValidationError {
+            // Expected.
+        } catch {
+            XCTFail("Expected ValidationError, got \(type(of: error))")
+        }
+
+        XCTAssertNotNil(try repo.fetch(id: snippet.id))
+        XCTAssertNotNil(try repo.fetch(id: other.id))
+    }
+
+    func testVocabSnippetsDeleteJSONReportsDeletedID() async throws {
+        let manager = try DatabaseManager(path: dbPath)
+        let repo = TextSnippetRepository(dbQueue: manager.dbQueue)
+        let snippet = TextSnippet(trigger: "my sig", expansion: "Original")
+        try repo.save(snippet)
+
+        let cmd = try VocabSnippetsCommand.DeleteSnippet.parse([
+            String(snippet.id.uuidString.prefix(8)),
+            "--database", dbPath,
+            "--json",
+        ])
         let output = try await capturingStdout {
             try await cmd.run()
         }
 
-        XCTAssertTrue(output.contains("Deleted: \"my sig\""))
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        XCTAssertEqual(decoded["id"] as? String, snippet.id.uuidString)
+        XCTAssertEqual(decoded["label"] as? String, "my sig")
         XCTAssertNil(try repo.fetch(id: snippet.id))
-        XCTAssertNotNil(try repo.fetch(id: other.id))
     }
 
     // MARK: - Schema
@@ -217,7 +439,7 @@ final class VocabCommandTests: XCTestCase {
         let outPath = tempDir.appendingPathComponent("out.json").path
         let cmd = try VocabExportCommand.parse([
             "--database", dbPath,
-            "--output", outPath
+            "--output", outPath,
         ])
         try await cmd.run()
 
@@ -231,7 +453,7 @@ final class VocabCommandTests: XCTestCase {
     // MARK: - Import (dry-run JSON)
 
     func testImportDryRunJSONReportsConflicts() async throws {
-        try seedDatabase(words: [("kubernetes", "Kubernetes")], snippets: [])
+        try seedDatabase(words: [("kubernetes", "Kubernetes"), ("old-only", nil)], snippets: [])
 
         let bundlePath = tempDir.appendingPathComponent("bundle.json").path
         try writeBundle(
@@ -260,6 +482,10 @@ final class VocabCommandTests: XCTestCase {
         XCTAssertEqual(decoded["wordsTotal"] as? Int, 2)
         XCTAssertEqual(decoded["snippetsTotal"] as? Int, 0)
         XCTAssertEqual((decoded["wordConflicts"] as? [String])?.count, 1)
+        XCTAssertEqual(decoded["wordsRemoved"] as? [String], [])
+        XCTAssertEqual(decoded["snippetsRemoved"] as? [String], [])
+        XCTAssertEqual(decoded["learnedWordsPreserved"] as? Int, 0)
+        XCTAssertEqual(decoded["policy"] as? String, "skip")
     }
 
     func testImportApplyJSONReturnsCounts() async throws {
@@ -279,7 +505,7 @@ final class VocabCommandTests: XCTestCase {
         let cmd = try VocabImportCommand.parse([
             "--database", dbPath,
             "--input", bundlePath,
-            "--json"
+            "--json",
         ])
         let output = try await capturingStdout {
             try await cmd.run()
@@ -292,21 +518,149 @@ final class VocabCommandTests: XCTestCase {
         XCTAssertEqual(decoded["wordsSkipped"] as? Int, 0)
     }
 
-    func testImportInvalidSchemaThrows() async throws {
-        let bundlePath = tempDir.appendingPathComponent("bad.json").path
-        try Data(#"{"schema":"not.us","version":1,"exportedAt":"2026-04-28T12:00:00Z","customWords":[],"textSnippets":[]}"#.utf8)
-            .write(to: URL(fileURLWithPath: bundlePath))
+    func testImportReplaceAllJSONRemovesAbsentEntries() async throws {
+        try seedDatabase(
+            words: [("old-manual", nil), ("keep", "Keep")],
+            snippets: [("old phrase", "gone"), ("keep phrase", "stay")]
+        )
+
+        let bundlePath = tempDir.appendingPathComponent("bundle.json").path
+        try writeBundle(
+            to: bundlePath,
+            customWords: [
+                .init(word: "keep", replacement: "Updated", isEnabled: true, createdAt: nil)
+            ],
+            textSnippets: [
+                .init(trigger: "keep phrase", expansion: "updated", isEnabled: true, action: nil, createdAt: nil)
+            ]
+        )
 
         let cmd = try VocabImportCommand.parse([
             "--database", dbPath,
             "--input", bundlePath,
+            "--policy", "replace-all",
+            "--json",
         ])
-        do {
+        let output = try await capturingStdout {
             try await cmd.run()
-            XCTFail("expected import to throw on invalid schema")
-        } catch {
-            // Expected — invalid schema rejected.
         }
+        let decoded = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        XCTAssertEqual(decoded["policy"] as? String, "replace-all")
+        XCTAssertEqual(decoded["wordsAdded"] as? Int, 0)
+        XCTAssertEqual(decoded["wordsReplaced"] as? Int, 1)
+        XCTAssertEqual(decoded["wordsRemoved"] as? Int, 1)
+        XCTAssertEqual(decoded["snippetsAdded"] as? Int, 0)
+        XCTAssertEqual(decoded["snippetsReplaced"] as? Int, 1)
+        XCTAssertEqual(decoded["snippetsRemoved"] as? Int, 1)
+    }
+
+    func testImportDryRunReplaceAllJSONReportsRemovals() async throws {
+        try seedDatabase(words: [("old-manual", nil)], snippets: [("old phrase", "gone")])
+
+        let manager = try DatabaseManager(path: dbPath)
+        try CustomWordRepository(dbQueue: manager.dbQueue)
+            .save(CustomWord(word: "keep-learned", source: .learned))
+
+        let bundlePath = tempDir.appendingPathComponent("bundle.json").path
+        try writeBundle(
+            to: bundlePath,
+            customWords: [
+                .init(word: "fresh", replacement: nil, isEnabled: true, createdAt: nil)
+            ],
+            textSnippets: []
+        )
+
+        let cmd = try VocabImportCommand.parse([
+            "--database", dbPath,
+            "--input", bundlePath,
+            "--policy", "replace-all",
+            "--dry-run",
+            "--json",
+        ])
+        let output = try await capturingStdout {
+            try await cmd.run()
+        }
+        let decoded = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        XCTAssertEqual(decoded["policy"] as? String, "replace-all")
+        XCTAssertEqual(decoded["wordsRemoved"] as? [String], ["old-manual"])
+        XCTAssertEqual(decoded["snippetsRemoved"] as? [String], ["old phrase"])
+        XCTAssertEqual(decoded["learnedWordsPreserved"] as? Int, 1)
+    }
+
+    func testImportReplaceAllRejectsEmptyBundleWithoutRemovingRows() async throws {
+        try seedDatabase(words: [("old-manual", nil)], snippets: [("old snippet", "keep")])
+        let bundlePath = tempDir.appendingPathComponent("empty-bundle.json").path
+        try writeBundle(to: bundlePath, customWords: [], textSnippets: [])
+
+        let cmd = try VocabImportCommand.parse([
+            "--database", dbPath,
+            "--input", bundlePath,
+            "--policy", "replace-all",
+            "--json",
+        ])
+        var thrownError: Error?
+        let output = try await capturingStdout {
+            do {
+                try await cmd.run()
+            } catch {
+                thrownError = error
+            }
+        }
+
+        let failure = try XCTUnwrap(thrownError)
+        XCTAssertEqual(CLI.normalizedExitCode(for: failure), cliValidationMisuseExitCode)
+        let decoded = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(decoded["ok"] as? Bool, false)
+        XCTAssertEqual(decoded["errorType"] as? String, "input_empty")
+        XCTAssertTrue((decoded["error"] as? String)?.contains("no words or snippets") == true)
+
+        let manager = try DatabaseManager(path: dbPath)
+        XCTAssertEqual(
+            try CustomWordRepository(dbQueue: manager.dbQueue).fetchAll().map(\.word),
+            ["old-manual"]
+        )
+        XCTAssertEqual(
+            try TextSnippetRepository(dbQueue: manager.dbQueue).fetchAll().map(\.trigger),
+            ["old snippet"]
+        )
+    }
+
+    func testImportInvalidSchemaThrows() async throws {
+        let bundlePath = tempDir.appendingPathComponent("bad.json").path
+        try Data(
+            #"{"schema":"not.us","version":1,"exportedAt":"2026-04-28T12:00:00Z","customWords":[],"textSnippets":[]}"#
+                .utf8
+        )
+        .write(to: URL(fileURLWithPath: bundlePath))
+
+        let cmd = try VocabImportCommand.parse([
+            "--database", dbPath,
+            "--input", bundlePath,
+            "--json",
+        ])
+        var thrownError: Error?
+        let output = try await capturingStdout {
+            do {
+                try await cmd.run()
+            } catch {
+                thrownError = error
+            }
+        }
+        let failure = try XCTUnwrap(thrownError)
+        XCTAssertEqual(CLI.normalizedExitCode(for: failure), cliValidationMisuseExitCode)
+        let decoded = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(decoded["ok"] as? Bool, false)
+        XCTAssertEqual(decoded["errorType"] as? String, "import_schema")
     }
 
     // MARK: - Helpers
@@ -349,7 +703,7 @@ final class VocabCommandTests: XCTestCase {
         let saved = dup(STDOUT_FILENO)
         defer { close(saved) }
         guard saved >= 0,
-              dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO) >= 0
+            dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO) >= 0
         else {
             XCTFail("failed to redirect stdout")
             return ""

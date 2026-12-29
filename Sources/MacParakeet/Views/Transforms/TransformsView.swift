@@ -230,6 +230,7 @@ struct TransformsView: View {
             ForEach(viewModel.transforms) { transform in
                 TransformCard(
                     transform: transform,
+                    isVisibleInMenuBar: viewModel.isVisibleInMenuBar(transform.id),
                     onEdit: { onEdit(transform) },
                     onDelete: {
                         viewModel.pendingDeleteTransform = transform
@@ -240,6 +241,12 @@ struct TransformsView: View {
                                 onBindingsChanged()
                             }
                         }
+                    },
+                    onToggleMenuBar: {
+                        viewModel.setVisibleInMenuBar(
+                            transform.id,
+                            visible: !viewModel.isVisibleInMenuBar(transform.id)
+                        )
                     }
                 )
             }
@@ -870,9 +877,11 @@ private extension TransformHistoryEntry {
 
 private struct TransformCard: View {
     let transform: Prompt
+    let isVisibleInMenuBar: Bool
     let onEdit: () -> Void
     let onDelete: () -> Void
     let onReset: () -> Void
+    let onToggleMenuBar: () -> Void
 
     @State private var isHovered = false
 
@@ -885,12 +894,11 @@ private struct TransformCard: View {
             .contextMenu {
                 cardActionMenu
             }
-            .accessibilityAction(named: transform.isBuiltIn ? "Reset Transform" : "Delete Transform") {
-                if transform.isBuiltIn {
-                    onReset()
-                } else {
-                    onDelete()
-                }
+            .accessibilityAction(named: "Delete Transform") {
+                onDelete()
+            }
+            .accessibilityAction(named: "Reset Transform") {
+                if transform.isBuiltIn { onReset() }
             }
 
             cardActions
@@ -914,6 +922,14 @@ private struct TransformCard: View {
                     UnboundShortcutChip()
                 }
                 Spacer()
+                if !isVisibleInMenuBar {
+                    Image(systemName: "menubar.rectangle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesignSystem.Colors.textSecondary)
+                        .opacity(0.55)
+                        .help("Hidden from Menu Bar")
+                        .accessibilityLabel("Hidden from Menu Bar")
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -946,20 +962,26 @@ private struct TransformCard: View {
     @ViewBuilder
     private var cardActions: some View {
         HStack(spacing: 4) {
+            Button(action: onToggleMenuBar) {
+                Image(systemName: isVisibleInMenuBar ? "menubar.rectangle" : "eye.slash")
+            }
+            .parakeetAction(.subtle)
+            .controlSize(.small)
+            .help(isVisibleInMenuBar ? "Hide from Menu Bar" : "Show in Menu Bar")
+            .accessibilityLabel(isVisibleInMenuBar ? "Hide from Menu Bar" : "Show in Menu Bar")
             if transform.isBuiltIn {
                 Button("Reset", action: onReset)
                     .parakeetAction(.subtle)
                     .controlSize(.small)
                     .accessibilityLabel("Reset Transform")
-            } else {
-                Button(action: onDelete) {
-                    Image(systemName: "trash")
-                }
-                .parakeetAction(.subtle)
-                .controlSize(.small)
-                .help("Delete this Transform")
-                .accessibilityLabel("Delete Transform")
             }
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+            }
+            .parakeetAction(.subtle)
+            .controlSize(.small)
+            .help("Delete this Transform")
+            .accessibilityLabel("Delete Transform")
         }
     }
 
@@ -967,9 +989,11 @@ private struct TransformCard: View {
     private var cardActionMenu: some View {
         if transform.isBuiltIn {
             Button("Reset Transform", action: onReset)
-        } else {
-            Button("Delete Transform", role: .destructive, action: onDelete)
+            Divider()
         }
+        Button(isVisibleInMenuBar ? "Hide from Menu Bar" : "Show in Menu Bar", action: onToggleMenuBar)
+        Divider()
+        Button("Delete Transform", role: .destructive, action: onDelete)
     }
 
     private func firstSentence(of body: String) -> String {

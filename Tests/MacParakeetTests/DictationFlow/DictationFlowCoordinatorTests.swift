@@ -5,15 +5,193 @@ import XCTest
 
 @MainActor
 final class DictationFlowCoordinatorTests: XCTestCase {
+    func testURLStartRecordsURLControlTelemetry() async throws {
+        let harness = try await makeRecordingHarness()
+        let telemetry = URLDictationTelemetrySpy()
+        Telemetry.configure(telemetry)
+        defer {
+            // Cancel the take, then dismiss its undo countdown.
+            harness.coordinator.cancelDictation()
+            harness.coordinator.cancelDictation()
+            Telemetry.configure(NoOpTelemetryService())
+        }
+
+        harness.coordinator.handleURLCommand(.start)
+
+        let recordedStart = await waitUntil {
+            telemetry.snapshot().contains { event in
+                if case .dictationStarted(trigger: .urlControl, mode: .persistent) = event { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(recordedStart, "URL start must record its own trigger and persistent mode")
+    }
+
+    func testURLRepeatedStartPreservesTakeAndStopDeliversOnce() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "URL dictation"))
+        harness.coordinator.handleURLCommand(.start)
+        harness.coordinator.handleURLCommand(.start)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.handleURLCommand(.start)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .recording(mode: .persistent))
+        harness.coordinator.handleURLCommand(.stop)
+        harness.coordinator.handleURLCommand(.stop)
+        harness.coordinator.handleURLCommand(.toggle)
+        harness.coordinator.handleURLCommand(.start)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .processing)
+        let pasted = await waitUntilAsync { await harness.clipboard.snapshot().pastedTexts.count == 1 }
+        XCTAssertTrue(pasted)
+        XCTAssertEqual(try harness.repo.fetchAll(limit: nil).map(\.rawTranscript), ["URL dictation"])
+    }
+
+    func testURLToggleCancelsPendingEntitlementsWithoutDelayedStart() async throws {
+        let harness = try await makeRecordingHarness()
+        harness.coordinator.handleURLCommand(.toggle)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .checkingEntitlements(mode: .persistent))
+        harness.coordinator.handleURLCommand(.toggle)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        let started = await waitUntil(timeoutMs: 300) { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertFalse(started)
+        XCTAssertEqual(try harness.repo.fetchAll(limit: nil).count, 0)
+    }
+
+    func testURLStopDuringStartupPreservesPendingStopAndDelivers() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "early stop"))
+        await harness.audio.configureStartCaptureDelay(milliseconds: 150)
+        harness.coordinator.handleURLCommand(.start)
+        let starting = await waitUntil {
+            harness.coordinator.flowStateForTesting == .startingService(mode: .persistent)
+        }
+        XCTAssertTrue(starting)
+        harness.coordinator.handleURLCommand(.stop)
+        for command in DictationURLCommand.allCases { harness.coordinator.handleURLCommand(command) }
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .pendingStop(mode: .persistent))
+        let pasted = await waitUntilAsync { await harness.clipboard.snapshot().pastedTexts.count == 1 }
+        XCTAssertTrue(pasted)
+    }
+
+    func testURLCommandsPreserveUndoWindow() async throws {
+        let harness = try await makeRecordingHarness()
+        harness.coordinator.handleURLCommand(.start)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.cancelDictation()
+        for command in DictationURLCommand.allCases { harness.coordinator.handleURLCommand(command) }
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .cancelCountdown)
+        harness.coordinator.cancelDictation()
+    }
+
+    func testURLCommandsDoNotInterruptPendingPaste() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "keep this paste"))
+        await harness.clipboard.setPasteDelayMs(300)
+        harness.coordinator.handleURLCommand(.start)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.handleURLCommand(.toggle)
+        let pasteStarted = await waitUntilAsync { await harness.clipboard.snapshot().pasteCallCount == 1 }
+        XCTAssertTrue(pasteStarted)
+        for command in DictationURLCommand.allCases { harness.coordinator.handleURLCommand(command) }
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .finishing(outcome: .success))
+        let pasted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pastedTexts == ["keep this paste "]
+        }
+        XCTAssertTrue(pasted)
+    }
+
+    func testURLStartRespectsInteractionArbiter() async throws {
+        let arbiter = GUIMutationArbiter()
+        let harness = try await makeRecordingHarness(mutationArbiter: arbiter)
+        let lease = try XCTUnwrap(arbiter.acquire(.transform))
+        harness.coordinator.handleURLCommand(.start)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        XCTAssertEqual(arbiter.current, lease)
+        arbiter.release(lease)
+        harness.coordinator.handleURLCommand(.start)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .checkingEntitlements(mode: .persistent))
+        harness.coordinator.handleURLCommand(.stop)
+    }
+
+    func testBusyDictationStartIsRefusedAndNextStartCanProceed() async throws {
+        let arbiter = GUIMutationArbiter()
+        let harness = try await makeRecordingHarness(mutationArbiter: arbiter)
+        let transformLease = try XCTUnwrap(arbiter.acquire(.transform))
+
+        XCTAssertFalse(harness.coordinator.startDictation(mode: .persistent))
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        XCTAssertEqual(arbiter.current, transformLease)
+
+        arbiter.release(transformLease)
+        XCTAssertTrue(harness.coordinator.startDictation(mode: .persistent))
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .checkingEntitlements(mode: .persistent))
+        harness.coordinator.cancelDictation()
+    }
+
+    func testVoiceControlCannotAcquireDuringDictationCancelUndoWindow() async throws {
+        let arbiter = GUIMutationArbiter()
+        let harness = try await makeRecordingHarness(mutationArbiter: arbiter)
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        XCTAssertNil(arbiter.acquire(.voiceControl))
+        harness.coordinator.cancelDictation()
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .cancelCountdown)
+        XCTAssertNil(arbiter.acquire(.voiceControl), "Undo can still resume this dictation")
+        harness.coordinator.cancelDictation()
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        XCTAssertNotNil(arbiter.acquire(.voiceControl))
+    }
+
     func testPillStartedPersistentRecordingSyncsFnHotkeyToStop() async throws {
         let harness = try await makeRecordingHarness()
         let fnManager = HotkeyManager(trigger: .fn)
-        harness.coordinator.hotkeyManagers = [fnManager]
+        // Isolate from the host keyboard and prove a Caps Lock latch (key 57)
+        // does not contaminate Fn-stop after a pill-started recording. Fn press
+        // reconciles CGEventSource keyState; an unstubbed leftover ordinary
+        // key would treat the stop gesture as contaminated and return [].
+        fnManager.setPhysicalKeyStateProviderForTesting { $0 == 57 }
+        let polishManager = HotkeyManager(trigger: .control, gestureMode: .singleTapToggle)
+        polishManager.setPhysicalKeyStateProviderForTesting { _ in false }
+        harness.coordinator.hotkeyManagers = [fnManager, polishManager]
+        let regularSpec = AppHotkeyCoordinator.DictationHotkeyPlan.Spec(
+            trigger: .fn,
+            gestureMode: .doubleTapAndHold
+        )
+        let polishSpec = AppHotkeyCoordinator.DictationHotkeyPlan.Spec(
+            trigger: .control,
+            gestureMode: .singleTapToggle,
+            aiFormatterEnabled: true
+        )
+        harness.coordinator.onSyncHotkeyRecordingMode = { mode in
+            AppHotkeyCoordinator.syncDictationHotkeyManagers(
+                [(spec: regularSpec, manager: fnManager), (spec: polishSpec, manager: polishManager)],
+                mode: mode,
+                activeHotkey: nil
+            )
+        }
 
         harness.coordinator.startDictation(mode: .persistent, trigger: .pillClick)
 
-        let started = await waitUntil { self.isRecording(harness.coordinator.overlayStateForTesting) }
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
         XCTAssertTrue(started)
+        XCTAssertEqual(
+            polishManager.modifierFlagsChangedOutputsForTesting(
+                flags: [.maskControl],
+                timestampMs: 900
+            ),
+            []
+        )
+        XCTAssertEqual(
+            polishManager.modifierFlagsChangedOutputsForTesting(
+                flags: [],
+                timestampMs: 950
+            ),
+            [],
+            "AI polish must not stop a take started from the pill"
+        )
         XCTAssertEqual(
             fnManager.modifierFlagsChangedOutputsForTesting(
                 flags: [.maskSecondaryFn],
@@ -25,7 +203,500 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         harness.coordinator.cancelDictation()
     }
 
-    func testSuccessfulMicPermissionRequestDismissesStaleStartFailure() async throws {
+    func testDiscardClearsShortcutOwnerWithoutAHotkeyResetEffect() async throws {
+        let harness = try await makeRecordingHarness()
+        var clearCount = 0
+        harness.coordinator.onHotkeyRecordingEnded = { clearCount += 1 }
+
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.discardProvisionalRecording(showReadyPill: false)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        XCTAssertEqual(clearCount, 1)
+    }
+
+    func testPillRestartClearsPreviousShortcutOwner() async throws {
+        let harness = try await makeRecordingHarness()
+        var clearCount = 0
+        harness.coordinator.onHotkeyRecordingEnded = { clearCount += 1 }
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .pillClick)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .checkingEntitlements(mode: .persistent))
+        XCTAssertEqual(clearCount, 1)
+    }
+
+    func testPersistentBackToBackDictationsPasteJustCompletedTranscript() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configureSequence(results: [
+            STTResult(text: "first dictated message"),
+            STTResult(text: "second dictated message"),
+        ])
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let firstStarted = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(firstStarted)
+
+        harness.coordinator.stopDictation()
+        let firstPasted = await waitUntilAsync {
+            let snapshot = await harness.clipboard.snapshot()
+            return snapshot.pastedTexts.count == 1 && harness.coordinator.flowStateForTesting == .idle
+        }
+        XCTAssertTrue(firstPasted)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let secondStarted = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(secondStarted)
+
+        harness.coordinator.stopDictation()
+        let secondPasted = await waitUntilAsync {
+            let snapshot = await harness.clipboard.snapshot()
+            return snapshot.pastedTexts.count == 2 && harness.coordinator.flowStateForTesting == .idle
+        }
+        XCTAssertTrue(secondPasted)
+
+        let clipboardSnapshot = await harness.clipboard.snapshot()
+        XCTAssertEqual(
+            clipboardSnapshot.pastedTexts,
+            ["first dictated message ", "second dictated message "]
+        )
+        XCTAssertEqual(clipboardSnapshot.lastPastedText, "second dictated message ")
+
+        let savedTranscripts = try harness.repo.fetchAll(limit: nil).map(\.rawTranscript)
+        XCTAssertEqual(savedTranscripts.count, 2)
+        XCTAssertTrue(savedTranscripts.contains("first dictated message"))
+        XCTAssertTrue(savedTranscripts.contains("second dictated message"))
+    }
+
+    func testObserverHooksReportFlowStatesAndDeliveredTranscript() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "practice words"))
+        var states: [DictationFlowState] = []
+        var delivered: [String] = []
+        harness.coordinator.onFlowStateChanged = { states.append($0) }
+        harness.coordinator.onDictationDelivered = { delivered.append($0) }
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        let finished = await waitUntil { delivered.count == 1 }
+        XCTAssertTrue(finished)
+
+        XCTAssertEqual(delivered, ["practice words"], "the hook carries the transcript, not the paste spacing")
+        XCTAssertTrue(states.contains(.recording(mode: .holdToTalk)))
+        XCTAssertTrue(states.contains(.processing))
+        for index in states.indices.dropFirst() {
+            XCTAssertNotEqual(states[index], states[index - 1], "the state hook fires only on changes")
+        }
+    }
+
+    func testPasteFailureCopyStillDeliversPracticeTranscript() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "practice fallback"))
+        await harness.clipboard.setPasteError(ClipboardServiceError.eventSourceUnavailable)
+        var delivered: [String] = []
+        harness.coordinator.onDictationDelivered = { delivered.append($0) }
+
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        let finished = await waitUntil { delivered.count == 1 }
+        XCTAssertTrue(finished)
+
+        XCTAssertEqual(delivered, ["practice fallback"])
+        let clipboard = await harness.clipboard.snapshot()
+        XCTAssertEqual(clipboard.lastCopiedText, "practice fallback")
+        XCTAssertTrue(clipboard.pastedTexts.isEmpty)
+    }
+
+    func testProcessingCancellationNeverDeliversAfterOwnedTaskSettles() async throws {
+        for preserve in [false, true] {
+            for cancelAfterCommit in [false, true] {
+                let harness = try await makeRecordingHarness(preserveDiscarded: preserve)
+                await harness.stt.configure(result: STTResult(text: "cancelled dictation"))
+                let suspended = expectation(description: "Processing suspended")
+                let release = ProcessingCancellationGate()
+                if cancelAfterCommit {
+                    await harness.service.setSuccessDisplayWaiterForTesting {
+                        suspended.fulfill()
+                        await release.wait()
+                    }
+                } else {
+                    await harness.stt.setTranscribeHook {
+                        suspended.fulfill()
+                        await release.wait()
+                    }
+                }
+                var delivered: [String] = []
+                harness.coordinator.onDictationDelivered = { delivered.append($0) }
+                harness.coordinator.startDictation(mode: .persistent)
+                let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+                XCTAssertTrue(started)
+                harness.coordinator.stopDictation()
+                await fulfillment(of: [suspended], timeout: 2)
+                let processingTask = try XCTUnwrap(harness.coordinator.processingTaskForTesting)
+                harness.coordinator.cancelDictation()
+                await release.open()
+                await processingTask.value
+                let clipboard = await harness.clipboard.snapshot()
+                XCTAssertEqual(clipboard.pasteCallCount, 0)
+                XCTAssertTrue(clipboard.pastedTexts.isEmpty)
+                XCTAssertNil(clipboard.lastCopiedText)
+                XCTAssertTrue(delivered.isEmpty)
+                XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+                let rows = try harness.repo.fetchAll()
+                XCTAssertEqual(rows.count, cancelAfterCommit || preserve ? 1 : 0)
+                XCTAssertTrue(rows.allSatisfy { $0.status == (cancelAfterCommit ? .completed : .cancelled) })
+            }
+        }
+    }
+
+    func testDismissingPracticeWhileTranscribingPreventsPasteAndDelivery() async throws {
+        let harness = try await makeRecordingHarness()
+        harness.coordinator.isPracticeTarget = { true }
+        await harness.stt.configure(result: STTResult(text: "abandoned practice"))
+        let transcribing = expectation(description: "STT suspended")
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        defer { continuation.finish() }
+        await harness.stt.setTranscribeHook {
+            transcribing.fulfill()
+            for await _ in release { break }
+        }
+        var delivered: [String] = []
+        harness.coordinator.onDictationDelivered = { delivered.append($0) }
+
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        await fulfillment(of: [transcribing], timeout: 2)
+        harness.coordinator.dismissPracticeDictation()
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+
+        continuation.yield(())
+        let unexpectedlyDelivered = await waitUntil(timeoutMs: 300) { !delivered.isEmpty }
+        XCTAssertFalse(unexpectedlyDelivered)
+        let clipboard = await harness.clipboard.snapshot()
+        XCTAssertTrue(clipboard.pastedTexts.isEmpty)
+    }
+
+    func testDismissingPracticeDuringPendingPasteCancelsInsertion() async throws {
+        let harness = try await makeRecordingHarness()
+        harness.coordinator.isPracticeTarget = { true }
+        await harness.stt.configure(result: STTResult(text: "late practice paste"))
+        await harness.clipboard.setPasteDelayMs(500)
+        var delivered: [String] = []
+        harness.coordinator.onDictationDelivered = { delivered.append($0) }
+
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        let pasteStarted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pasteCallCount == 1
+        }
+        XCTAssertTrue(pasteStarted)
+
+        harness.coordinator.dismissPracticeDictation()
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+        let unexpectedlyDelivered = await waitUntil(timeoutMs: 600) { !delivered.isEmpty }
+        XCTAssertFalse(unexpectedlyDelivered)
+        let clipboard = await harness.clipboard.snapshot()
+        XCTAssertTrue(clipboard.pastedTexts.isEmpty)
+        XCTAssertNil(clipboard.lastCopiedText)
+    }
+
+    func testDismissingPracticeDoesNotCancelOrdinaryPendingPaste() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "ordinary dictation"))
+        await harness.clipboard.setPasteDelayMs(300)
+
+        harness.coordinator.startDictation(mode: .persistent)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        let pasteStarted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pasteCallCount == 1
+        }
+        XCTAssertTrue(pasteStarted)
+
+        harness.coordinator.dismissPracticeDictation()
+        let pasted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pastedTexts == ["ordinary dictation "]
+        }
+        XCTAssertTrue(pasted)
+    }
+
+    func testHotkeyRestartDuringSuccessDwellKeepsHoldToTalkRelease() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configureSequence(results: [
+            STTResult(text: "first take"),
+            STTResult(text: "second take"),
+        ])
+        await harness.clipboard.setPasteDelayMs(100)
+        let manager = HotkeyManager(trigger: .fn, gestureMode: .doubleTapAndHold)
+        // The flow's resets read physical state; keep the real keyboard out.
+        manager.setPhysicalKeyStateProviderForTesting { _ in false }
+        manager.setPhysicalFlagsProviderForTesting { [] }
+        harness.coordinator.hotkeyManagers = [manager]
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let firstStarted = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(firstStarted)
+        harness.coordinator.stopDictation()
+        let successVisible = await waitUntil {
+            if case .success = harness.coordinator.overlayStateForTesting { return true }
+            return false
+        }
+        XCTAssertTrue(successVisible)
+
+        _ = manager.modifierFlagsChangedOutputsForTesting(
+            flags: [.maskSecondaryFn],
+            timestampMs: 10_000,
+            changedKeyCode: HotkeyTrigger.canonicalFnKeyCode
+        )
+        XCTAssertEqual(manager.startupDebounceElapsedForTesting(), [.startRecording(mode: .holdToTalk)])
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+        let secondStarted = await waitUntil {
+            harness.coordinator.flowStateForTesting == .recording(mode: .holdToTalk)
+        }
+        XCTAssertTrue(secondStarted)
+
+        XCTAssertEqual(
+            manager.modifierFlagsChangedOutputsForTesting(
+                flags: [],
+                timestampMs: 11_000,
+                changedKeyCode: HotkeyTrigger.canonicalFnKeyCode
+            ),
+            [.cancelStartupDebounce, .cancelHoldWindow, .stopRecording]
+        )
+        harness.coordinator.stopDictation()
+    }
+
+    func testSuccessDwellRestartDoesNotCancelCompletedPaste() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configureSequence(results: [
+            STTResult(text: "first delayed paste"),
+            STTResult(text: "second dictation"),
+        ])
+        await harness.clipboard.setPasteDelayMs(100)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let firstStarted = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(firstStarted)
+
+        harness.coordinator.stopDictation()
+        let firstSuccessVisible = await waitUntil {
+            if case .success = harness.coordinator.overlayStateForTesting { return true }
+            return false
+        }
+        XCTAssertTrue(firstSuccessVisible)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let secondStarted = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(secondStarted)
+
+        harness.coordinator.stopDictation()
+        let bothPasted = await waitUntilAsync {
+            let snapshot = await harness.clipboard.snapshot()
+            return snapshot.pastedTexts.count == 2
+        }
+        XCTAssertTrue(bothPasted)
+
+        let clipboardSnapshot = await harness.clipboard.snapshot()
+        XCTAssertEqual(
+            clipboardSnapshot.pastedTexts,
+            ["first delayed paste ", "second dictation "]
+        )
+    }
+
+    func testCaptureCuesPlayStartOnLiveCaptureAndStopWhenMicCloses() async throws {
+        let harness = try await makeRecordingHarness(captureSoundsEnabled: true)
+        await harness.stt.configure(result: STTResult(text: "hello"))
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        XCTAssertEqual(harness.cues.played, [.recordStart])
+
+        harness.coordinator.stopDictation()
+        let stopped = await waitUntil { harness.cues.played == [.recordStart, .recordStop] }
+        XCTAssertTrue(stopped, "Unexpected cues: \(harness.cues.played)")
+        let pasted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted)
+        XCTAssertEqual(harness.cues.played, [.recordStart, .recordStop])
+    }
+
+    // MARK: Escape = paste without Return (PDX)
+
+    func testAutoReturnModePressesReturnAfterNormalStop() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let pasted = await waitUntilAsync { await harness.clipboard.snapshot().pastedTexts.count == 1 }
+        XCTAssertTrue(pasted)
+        let actionAfterPaste = await harness.clipboard.snapshot().lastPostPasteAction
+        XCTAssertEqual(actionAfterPaste, .returnKey, "Baseline: hold mode auto-submits")
+    }
+
+    func testEscapeWhileRecordingInAutoReturnModePastesWithoutReturn() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        let pasted = await waitUntilAsync(timeoutMs: 3000) {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted, "Escape must keep the take in auto-Return mode")
+        let snapshot = await harness.clipboard.snapshot()
+        XCTAssertTrue(snapshot.lastPastedText?.lowercased().contains("hello there") == true, "\(String(describing: snapshot.lastPastedText))")
+        XCTAssertNil(snapshot.lastPostPasteAction, "Escape must skip the automatic Return")
+    }
+
+    func testDoubleEscapeWhileRecordingInAutoReturnModeDiscards() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        harness.coordinator.cancelDictation(reason: .escape)
+        let pasted = await waitUntilAsync(timeoutMs: 900) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted, "A quick second Escape throws the take away")
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+    }
+
+    func testEscapeWhileProcessingInAutoReturnModeSkipsReturn() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        await harness.stt.setTranscribeHook { try? await Task.sleep(for: .milliseconds(300)) }
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let processing = await waitUntil { harness.coordinator.flowStateForTesting == .processing }
+        XCTAssertTrue(processing)
+        // After key release the gesture layer reports Escape as "idle".
+        harness.coordinator.dismissOverlayIfError()
+
+        let pasted = await waitUntilAsync(timeoutMs: 3000) {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted)
+        let actionAfterPaste = await harness.clipboard.snapshot().lastPostPasteAction
+        XCTAssertNil(actionAfterPaste)
+    }
+
+    func testDoubleEscapeWhileProcessingInAutoReturnModeDiscards() async throws {
+        let harness = try await makeRecordingHarness(autoReturn: true)
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        await harness.stt.setTranscribeHook { try? await Task.sleep(for: .milliseconds(300)) }
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.stopDictation()
+        let processing = await waitUntil { harness.coordinator.flowStateForTesting == .processing }
+        XCTAssertTrue(processing)
+        harness.coordinator.dismissOverlayIfError()
+        harness.coordinator.dismissOverlayIfError()
+
+        let pasted = await waitUntilAsync(timeoutMs: 900) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .idle)
+    }
+
+    func testEscapeWithoutAutoReturnStillCancels() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "hello there"))
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation(reason: .escape)
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .cancelCountdown)
+        let pasted = await waitUntilAsync(timeoutMs: 700) {
+            await harness.clipboard.snapshot().pasteCallCount > 0
+        }
+        XCTAssertFalse(pasted, "Send mode keeps Escape as cancel")
+        harness.coordinator.cancelDictation(reason: .escape)
+    }
+
+    func testCaptureCuesPairOnCancel() async throws {
+        let harness = try await makeRecordingHarness(captureSoundsEnabled: true)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.cancelDictation()
+        let stopped = await waitUntil { harness.cues.played == [.recordStart, .recordStop] }
+        XCTAssertTrue(stopped, "Cancel closes the mic, so it owes the stop cue: \(harness.cues.played)")
+        harness.coordinator.cancelDictation()
+        let extraCue = await waitUntil(timeoutMs: 300) { harness.cues.played.count > 2 }
+        XCTAssertFalse(extraCue, "Confirming the cancel must not play a second stop cue: \(harness.cues.played)")
+    }
+
+    func testCaptureCuesStaySilentWhenPreferenceIsOff() async throws {
+        let harness = try await makeRecordingHarness()
+        await harness.stt.configure(result: STTResult(text: "hello"))
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+        harness.coordinator.stopDictation()
+        let pasted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted)
+
+        XCTAssertEqual(harness.cues.played, [])
+    }
+
+    func testStopDuringStartPlaysNeitherCue() async throws {
+        let harness = try await makeRecordingHarness(captureSoundsEnabled: true)
+        await harness.stt.configure(result: STTResult(text: "hello"))
+        await harness.audio.configureStartCaptureDelay(milliseconds: 150)
+
+        harness.coordinator.startDictation(mode: .persistent, trigger: .hotkey)
+        let starting = await waitUntil {
+            if case .startingService = harness.coordinator.flowStateForTesting { return true }
+            return false
+        }
+        XCTAssertTrue(starting)
+        harness.coordinator.stopDictation()
+
+        let pasted = await waitUntilAsync {
+            await harness.clipboard.snapshot().pastedTexts.count == 1
+        }
+        XCTAssertTrue(pasted)
+        XCTAssertEqual(harness.cues.played, [], "A take that never announced itself must not play a lone stop cue")
+    }
+
+    func testSuccessfulMicPermissionRequestContinuesIntoCapture() async throws {
         let harness = try await makeMicPermissionHarness(
             microphonePermission: .notDetermined,
             requestMicResult: true
@@ -39,13 +710,200 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         XCTAssertTrue(requestedPermission)
         XCTAssertEqual(harness.permissionService.microphonePermission, .granted)
         XCTAssertEqual(harness.permissionService.openMicrophoneSettingsCallCount, 0)
+
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
         let startCaptureCalled = await harness.audio.startCaptureCalled
         XCTAssertTrue(startCaptureCalled)
-
-        let dismissedStaleError = await waitUntil {
-            harness.coordinator.overlayStateForTesting == nil
+        if case .error = harness.coordinator.overlayStateForTesting {
+            XCTFail("Granting the microphone on first press should start capture, not show a start-failure overlay")
         }
-        XCTAssertTrue(dismissedStaleError)
+    }
+
+    func testHoldToTalkMicGrantDoesNotStartCapture() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .notDetermined,
+            requestMicResult: true
+        )
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let requestedPermission = await waitUntil {
+            harness.permissionService.requestMicrophonePermissionCallCount == 1
+        }
+        XCTAssertTrue(requestedPermission)
+        XCTAssertEqual(harness.permissionService.microphonePermission, .granted)
+
+        let returnedToIdle = await waitUntil {
+            harness.coordinator.flowStateForTesting == .idle
+        }
+        XCTAssertTrue(returnedToIdle)
+        let startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertFalse(
+            startCaptureCalled,
+            "The system mic sheet interrupts a hold; capture must wait for the next hold"
+        )
+        if case .error = harness.coordinator.overlayStateForTesting {
+            XCTFail("A successful hold-to-talk grant should not show a start-failure overlay")
+        }
+    }
+
+    func testHoldToTalkStartsCaptureWhenMicrophoneAlreadyGranted() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .granted,
+            requestMicResult: true
+        )
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(
+            started,
+            "Hold-to-talk with an already-granted mic must start capture on this hold"
+        )
+        XCTAssertEqual(harness.permissionService.requestMicrophonePermissionCallCount, 0)
+        let startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertTrue(startCaptureCalled)
+        guard case .recording(mode: .holdToTalk) = harness.coordinator.flowStateForTesting else {
+            return XCTFail("Expected hold-to-talk recording, got \(harness.coordinator.flowStateForTesting)")
+        }
+        if case .error = harness.coordinator.overlayStateForTesting {
+            XCTFail("An already-granted hold-to-talk start should not show a start-failure overlay")
+        }
+
+        harness.coordinator.stopDictation()
+        let leftRecording = await waitUntil {
+            !self.isFlowRecording(harness.coordinator.flowStateForTesting)
+        }
+        XCTAssertTrue(leftRecording, "Releasing hold-to-talk must leave the recording state")
+    }
+
+    /// The collapse starts at release and should not finish long before the
+    /// tail's audio stops being recorded.
+    func testPillCollapseCoversThePushToTalkStopTail() {
+        let tailSeconds = Double(AppHotkeyCoordinator.holdToTalkStopTailMs) / 1_000
+        XCTAssertGreaterThanOrEqual(DictationOverlayView.stateTransitionSeconds, tailSeconds)
+    }
+
+    /// Releasing push-to-talk shows the processing pill during the stop tail,
+    /// before the real stop arrives; an abandoned tail restores recording.
+    func testStopPendingShowsProcessingBeforeStopAndCanRevert() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .granted,
+            requestMicResult: true
+        )
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+        let started = await waitUntil { self.isFlowRecording(harness.coordinator.flowStateForTesting) }
+        XCTAssertTrue(started)
+
+        harness.coordinator.showStopPending()
+        guard case .processing = harness.coordinator.overlayStateForTesting else {
+            return XCTFail("Expected the processing pill during the stop tail")
+        }
+        XCTAssertEqual(harness.coordinator.flowStateForTesting, .recording(mode: .holdToTalk))
+
+        harness.coordinator.cancelStopPending()
+        guard case .recording = harness.coordinator.overlayStateForTesting else {
+            return XCTFail("An abandoned tail must restore the recording pill")
+        }
+
+        harness.coordinator.showStopPending()
+        harness.coordinator.stopDictation()
+        let leftRecording = await waitUntil {
+            !self.isFlowRecording(harness.coordinator.flowStateForTesting)
+        }
+        XCTAssertTrue(leftRecording)
+        // A late cancel after the real stop must not bring the recording pill back.
+        harness.coordinator.cancelStopPending()
+        if case .recording = harness.coordinator.overlayStateForTesting {
+            XCTFail("cancelStopPending after stop must not restore recording")
+        }
+    }
+
+    func testHoldToTalkSecondHoldStartsCaptureAfterMicSheetGrant() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .notDetermined,
+            requestMicResult: true
+        )
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let returnedToIdle = await waitUntil {
+            harness.coordinator.flowStateForTesting == .idle
+                && harness.permissionService.requestMicrophonePermissionCallCount == 1
+        }
+        XCTAssertTrue(returnedToIdle)
+        var startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertFalse(startCaptureCalled)
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let started = await waitUntil {
+            if case .recording(mode: .holdToTalk) = harness.coordinator.flowStateForTesting {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(
+            started,
+            "The hold after the system mic sheet must start hold-to-talk capture"
+        )
+        XCTAssertEqual(harness.permissionService.requestMicrophonePermissionCallCount, 1)
+        startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertTrue(startCaptureCalled)
+
+        harness.coordinator.stopDictation()
+        let leftRecording = await waitUntil {
+            !self.isFlowRecording(harness.coordinator.flowStateForTesting)
+        }
+        XCTAssertTrue(leftRecording, "The second hold must leave recording before the test exits")
+    }
+
+    func testHoldToTalkDeniedMicrophoneDoesNotStartCapture() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .denied,
+            requestMicResult: false
+        )
+        harness.coordinator.testHook_skipMicPermissionAlert = true
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let failed = await waitUntil {
+            harness.coordinator.flowStateForTesting
+                == .finishing(outcome: .error("Microphone access required"))
+        }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(harness.permissionService.requestMicrophonePermissionCallCount, 0)
+        let startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertFalse(startCaptureCalled)
+        guard case .error(let message) = harness.coordinator.overlayStateForTesting else {
+            return XCTFail("Denied mic should show the start-failure overlay")
+        }
+        XCTAssertEqual(message, "Microphone access required")
+    }
+
+    func testHoldToTalkSheetDenialDoesNotStartCapture() async throws {
+        let harness = try await makeMicPermissionHarness(
+            microphonePermission: .notDetermined,
+            requestMicResult: false
+        )
+        harness.coordinator.testHook_skipMicPermissionAlert = true
+
+        harness.coordinator.startDictation(mode: .holdToTalk, trigger: .hotkey)
+
+        let failed = await waitUntil {
+            harness.coordinator.flowStateForTesting
+                == .finishing(outcome: .error("Microphone access required"))
+        }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(harness.permissionService.requestMicrophonePermissionCallCount, 1)
+        XCTAssertEqual(harness.permissionService.microphonePermission, .denied)
+        let startCaptureCalled = await harness.audio.startCaptureCalled
+        XCTAssertFalse(startCaptureCalled)
+        guard case .error(let message) = harness.coordinator.overlayStateForTesting else {
+            return XCTFail("A denied mic sheet should show the start-failure overlay")
+        }
+        XCTAssertEqual(message, "Microphone access required")
     }
 
     func testMenuBarPreferenceMatchesStateMachineIntent() {
@@ -69,6 +927,17 @@ final class DictationFlowCoordinatorTests: XCTestCase {
 
         for state in states {
             XCTAssertNil(DictationFlowCoordinator.menuBarPreference(for: state), "Expected nil for \(state)")
+        }
+    }
+
+    func testMeetingRecordingWaitsForReadyOverlayAndAllDictationWork() {
+        XCTAssertFalse(DictationFlowCoordinator.isBusyForMeetingRecording(for: .idle))
+        for state: DictationFlowState in [
+            .ready, .checkingEntitlements(mode: .persistent), .startingService(mode: .persistent),
+            .recording(mode: .holdToTalk), .pendingStop(mode: .persistent), .processing,
+            .cancelCountdown, .finishing(outcome: .success), .finishing(outcome: .error("failed")),
+        ] {
+            XCTAssertTrue(DictationFlowCoordinator.isBusyForMeetingRecording(for: state), "Expected busy for \(state)")
         }
     }
 
@@ -151,6 +1020,20 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         XCTAssertEqual(message, "Paste failed and the clipboard could not be updated.")
     }
 
+    func testStreamingPartialInsertMessageReportsClipboardWhenCopied() {
+        XCTAssertEqual(
+            DictationFlowCoordinator.streamingPartialInsertMessage(copiedToClipboard: true),
+            "Dictation did not finish. The full transcript is on the clipboard."
+        )
+    }
+
+    func testStreamingPartialInsertMessageReportsClipboardFailureWhenNotCopied() {
+        XCTAssertEqual(
+            DictationFlowCoordinator.streamingPartialInsertMessage(copiedToClipboard: false),
+            "Dictation did not finish, and the clipboard could not be updated."
+        )
+    }
+
     func testPasteFailureMessageStaysGenericWhenCopiedWithoutAccessibilityCause() {
         // A non-permission paste failure (e.g. CGEvent infrastructure) that still
         // landed on the clipboard must keep the generic copy - it must NOT claim
@@ -197,13 +1080,27 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         )
     }
 
+    func testCommandFailureBucketSplitsStreamingCursorFailures() {
+        XCTAssertEqual(
+            DictationFlowCoordinator.commandFailureBucket(for: StreamingCursorError.eventSourceUnavailable),
+            "streaming_event_source_unavailable"
+        )
+        XCTAssertEqual(
+            DictationFlowCoordinator.commandFailureBucket(for: StreamingCursorError.eventCreationFailed),
+            "streaming_event_creation_failed"
+        )
+        XCTAssertEqual(
+            DictationFlowCoordinator.commandFailureBucket(for: StreamingCursorError.partialInsert),
+            "streaming_partial_insert"
+        )
+    }
+
     private func makeMicPermissionHarness(
         microphonePermission: PermissionStatus,
         requestMicResult: Bool
     ) async throws -> MicPermissionHarness {
         let dbManager = try DatabaseManager()
         let audio = MockAudioProcessor()
-        await audio.configureCaptureError(AudioProcessorError.microphonePermissionDenied)
         let stt = MockSTTClient()
         let repo = DictationRepository(dbQueue: dbManager.dbQueue)
         let service = DictationService(
@@ -250,54 +1147,90 @@ final class DictationFlowCoordinatorTests: XCTestCase {
         )
     }
 
-    private func makeRecordingHarness() async throws -> RecordingHarness {
+    private func makeRecordingHarness(
+        mutationArbiter: GUIMutationArbiter? = nil,
+        captureSoundsEnabled: Bool = false,
+        preserveDiscarded: Bool = false,
+        autoReturn: Bool = false
+    ) async throws -> RecordingHarness {
         let dbManager = try DatabaseManager()
         let audio = MockAudioProcessor()
         let stt = MockSTTClient()
+        let clipboard = MockClipboardService()
+        await audio.configure(
+            captureResult: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
         let repo = DictationRepository(dbQueue: dbManager.dbQueue)
+        var voiceReturnTriggers: (@Sendable () -> [String])?
+        var voiceReturnMode: (@Sendable () -> VoiceReturnMode)?
+        if autoReturn {
+            voiceReturnTriggers = { ["hold it"] }
+            voiceReturnMode = { VoiceReturnMode.hold }
+        }
         let service = DictationService(
             audioProcessor: audio,
             sttTranscriber: stt,
-            dictationRepo: repo
+            dictationRepo: repo,
+            shouldPreserveDiscardedDictations: { preserveDiscarded },
+            voiceReturnTriggers: voiceReturnTriggers,
+            voiceReturnMode: voiceReturnMode
         )
 
         let settingsDefaults = makeTestDefaults(prefix: "recording-settings")
         settingsDefaults.set(false, forKey: UserDefaultsAppRuntimePreferences.showIdlePillKey)
         let settings = SettingsViewModel(defaults: settingsDefaults)
-        let preferences = UserDefaultsAppRuntimePreferences(
-            defaults: makeTestDefaults(prefix: "recording-preferences")
+        let preferencesDefaults = makeTestDefaults(prefix: "recording-preferences")
+        preferencesDefaults.set(
+            captureSoundsEnabled,
+            forKey: UserDefaultsAppRuntimePreferences.playDictationCaptureSoundsKey
         )
+        if autoReturn {
+            preferencesDefaults.set(true, forKey: UserDefaultsAppRuntimePreferences.voiceReturnEnabledKey)
+            preferencesDefaults.set(["hold it"], forKey: UserDefaultsAppRuntimePreferences.voiceReturnTriggersKey)
+            preferencesDefaults.set(
+                VoiceReturnMode.hold.rawValue,
+                forKey: UserDefaultsAppRuntimePreferences.voiceReturnModeKey
+            )
+        }
+        let preferences = UserDefaultsAppRuntimePreferences(defaults: preferencesDefaults)
         let entitlements = EntitlementsService(
             config: LicensingConfig(checkoutURL: nil, expectedVariantID: nil),
             store: InMemoryKeyValueStore(),
             api: StubLicenseAPI()
         )
+        let cues = CaptureCueSpy()
 
         let coordinator = DictationFlowCoordinator(
             dictationService: service,
-            clipboardService: MockClipboardService(),
+            mutationArbiter: mutationArbiter,
+            clipboardService: clipboard,
             entitlementsService: entitlements,
             dictationRepo: repo,
             settingsViewModel: settings,
             sttRuntime: AlwaysReadySTTReadinessChecker(),
             runtimePreferences: preferences,
             permissionService: MockPermissionService(),
+            playCaptureCue: { cues.played.append($0) },
             overlayControllerFactory: { MicPermissionSpyDictationOverlayController(viewModel: $0) },
             onMenuBarIconUpdate: { _ in },
             onHistoryReload: {},
             onPresentEntitlementsAlert: { _ in }
         )
 
-        return RecordingHarness(coordinator: coordinator)
+        return RecordingHarness(
+            coordinator: coordinator,
+            service: service,
+            audio: audio,
+            stt: stt,
+            clipboard: clipboard,
+            repo: repo,
+            cues: cues
+        )
     }
 
     private func makeTestDefaults(prefix: String) -> UserDefaults {
-        let suiteName = "\(prefix)-\(UUID().uuidString)"
+        let suiteName = makeIsolatedDefaultsSuite("\(prefix)-")
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        addTeardownBlock {
-            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
-        }
         return defaults
     }
 
@@ -307,14 +1240,35 @@ final class DictationFlowCoordinatorTests: XCTestCase {
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
         while Date() < deadline {
+            if Task.isCancelled { return false }
             if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(5))
+            do {
+                try await Task.sleep(for: .milliseconds(5))
+            } catch {
+                return false
+            }
         }
         return condition()
     }
 
-    private func isRecording(_ state: DictationOverlayViewModel.OverlayState?) -> Bool {
-        guard let state else { return false }
+    private func waitUntilAsync(
+        timeoutMs: UInt64 = 2_500,
+        condition: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while Date() < deadline {
+            if Task.isCancelled { return false }
+            if await condition() { return true }
+            do {
+                try await Task.sleep(for: .milliseconds(5))
+            } catch {
+                return false
+            }
+        }
+        return await condition()
+    }
+
+    private func isFlowRecording(_ state: DictationFlowState) -> Bool {
         if case .recording = state { return true }
         return false
     }
@@ -327,7 +1281,49 @@ final class DictationFlowCoordinatorTests: XCTestCase {
 
     private struct RecordingHarness {
         let coordinator: DictationFlowCoordinator
+        let service: DictationService
+        let audio: MockAudioProcessor
+        let stt: MockSTTClient
+        let clipboard: MockClipboardService
+        let repo: DictationRepository
+        let cues: CaptureCueSpy
     }
+}
+
+private final class URLDictationTelemetrySpy: TelemetryServiceProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [TelemetryEventSpec] = []
+
+    func send(_ event: TelemetryEventSpec) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    func sendAndFlush(_ event: TelemetryEventSpec) async -> Bool {
+        send(event)
+        return true
+    }
+
+    func flush() async {}
+    func flushForTermination() {}
+
+    func clearQueue() {
+        lock.lock()
+        events.removeAll()
+        lock.unlock()
+    }
+
+    func snapshot() -> [TelemetryEventSpec] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+}
+
+@MainActor
+private final class CaptureCueSpy {
+    var played: [AppSound] = []
 }
 
 private struct AlwaysReadySTTReadinessChecker: DictationSTTReadinessChecking {

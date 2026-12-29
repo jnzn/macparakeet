@@ -82,7 +82,7 @@ final class TransformsHotkeyRegistryTests: XCTestCase {
                 modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
                 keyCode: 0x13,
                 keyLabel: "2"
-            ),
+            )
         ])
 
         // The previous binding for `a` is gone, only `b` remains.
@@ -176,207 +176,50 @@ final class TransformsHotkeyRegistryTests: XCTestCase {
         XCTAssertEqual(triggerCount, 2)
     }
 
-    // MARK: - Collision detection
+    // MARK: - Tap lifecycle (#1142)
 
-    private let checker = TransformsHotkeyCollisionChecker()
-
-    func testCollisionMissingModifierIsRejected() {
-        let bareKey = KeyboardShortcut(modifiers: 0, keyCode: 0x12, keyLabel: "1")
-        XCTAssertEqual(
-            checker.check(
-                candidate: bareKey,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: []
-            ),
-            .missingModifier
-        )
+    /// An empty filtering tap would still make every keystroke wait on this
+    /// process, so none is installed until a binding exists.
+    func testStartWithoutBindingsInstallsNoTap() {
+        let registry = TransformsHotkeyRegistry()
+        XCTAssertTrue(registry.start())
+        XCTAssertFalse(registry.isTapInstalled)
+        registry.stop()
+        XCTAssertFalse(registry.isTapInstalled)
     }
 
-    func testCollisionMacOSDeadKeyIsRejected() {
-        let optE = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x0E,
-            keyLabel: "E"
-        )
-        XCTAssertEqual(
-            checker.check(
-                candidate: optE,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: []
-            ),
-            .macOSDeadKey
-        )
-    }
-
-    func testCollisionDuplicateTransformReturnsOtherID() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        let otherID = UUID()
-        let result = checker.check(
-            candidate: opt1,
-            existing: [otherID: opt1],
-            excludingPromptID: nil,
-            reservedHotkeys: []
-        )
-        XCTAssertEqual(result, .duplicateTransform(otherPromptID: otherID))
-    }
-
-    func testCollisionDuplicateIgnoresExcludedPromptID() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        let selfID = UUID()
-        // The user is re-saving their own Transform without changing its
-        // shortcut; the existing binding shouldn't read as a duplicate.
-        XCTAssertNil(
-            checker.check(
-                candidate: opt1,
-                existing: [selfID: opt1],
-                excludingPromptID: selfID,
-                reservedHotkeys: []
+    func testTapFollowsBindingsAndRunsOffMainRunLoop() throws {
+        let registry = TransformsHotkeyRegistry()
+        XCTAssertTrue(registry.start())
+        defer { registry.stop() }
+        let id = UUID()
+        registry.register(
+            promptID: id,
+            shortcut: KeyboardShortcut(
+                modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
+                keyCode: 0x12,
+                keyLabel: "1"
             )
         )
-    }
+        guard registry.isTapInstalled else {
+            throw XCTSkip("Event tap creation needs Input Monitoring permission")
+        }
+        let source = try XCTUnwrap(registry.runLoopSourceForTesting)
+        XCTAssertFalse(CFRunLoopContainsSource(CFRunLoopGetMain(), source, .commonModes))
+        XCTAssertTrue(CFRunLoopContainsSource(EventTapThread.shared.runLoop, source, .commonModes))
 
-    func testCollisionReservedHotkeyConflictReturnsName() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        XCTAssertEqual(
-            checker.check(
-                candidate: opt1,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: [
-                    TransformShortcutReservedHotkey(name: "push to talk", trigger: opt1.hotkeyTrigger)
-                ]
-            ),
-            .reservedHotkey(name: "push to talk")
-        )
-    }
+        registry.unregister(promptID: id)
+        XCTAssertFalse(registry.isTapInstalled)
 
-    func testCollisionModifierOnlyReservedHotkeyConflictsWithChordUsingThatModifier() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        XCTAssertEqual(
-            checker.check(
-                candidate: opt1,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: [
-                    TransformShortcutReservedHotkey(name: "hands-free dictation", trigger: .option)
-                ]
-            ),
-            .reservedHotkey(name: "hands-free dictation")
-        )
-    }
-
-    func testCollisionBareModifierDictationReservedHotkeyAllowsChordUsingThatModifier() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        XCTAssertNil(
-            checker.check(
-                candidate: opt1,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: [
-                    TransformShortcutReservedHotkey(
-                        name: "push to talk",
-                        trigger: .option,
-                        conflictMode: .bareModifierDictation
-                    )
-                ]
+        registry.replaceBindings([
+            id: KeyboardShortcut(
+                modifiers: KeyboardShortcut.ModifierFlag.command.rawValue,
+                keyCode: 0x13,
+                keyLabel: "2"
             )
-        )
-    }
-
-    func testCollisionModifierChordReservedHotkeyDoesNotConflictWithSubsetTransformChord() {
-        let opt4 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x15,
-            keyLabel: "4"
-        )
-        XCTAssertNil(
-            checker.check(
-                candidate: opt4,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: [
-                    TransformShortcutReservedHotkey(name: "hands-free dictation", trigger: .fn),
-                    TransformShortcutReservedHotkey(
-                        name: "meeting recording",
-                        trigger: .modifierChord(modifiers: ["option", "command"])
-                    ),
-                ]
-            )
-        )
-    }
-
-    func testCollisionDisabledReservedHotkeyIsIgnored() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        XCTAssertNil(
-            checker.check(
-                candidate: opt1,
-                existing: [:],
-                excludingPromptID: nil,
-                reservedHotkeys: [
-                    TransformShortcutReservedHotkey(name: "file transcription", trigger: .disabled)
-                ]
-            )
-        )
-    }
-
-    func testCollisionAcceptsValidCandidate() {
-        let opt1 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x12,
-            keyLabel: "1"
-        )
-        let opt2 = KeyboardShortcut(
-            modifiers: KeyboardShortcut.ModifierFlag.option.rawValue,
-            keyCode: 0x13,
-            keyLabel: "2"
-        )
-        XCTAssertNil(
-            checker.check(
-                candidate: opt2,
-                existing: [UUID(): opt1],
-                excludingPromptID: nil,
-                reservedHotkeys: []
-            )
-        )
-    }
-
-    func testCollisionPriorityModifierBeatsDuplicate() {
-        // A bare-key candidate is rejected for missing-modifier even if
-        // it would also be a duplicate. Modifier check runs first because
-        // it's the more actionable user-facing error.
-        let bare = KeyboardShortcut(modifiers: 0, keyCode: 0x12, keyLabel: "1")
-        let result = checker.check(
-            candidate: bare,
-            existing: [UUID(): bare],
-            excludingPromptID: nil,
-            reservedHotkeys: []
-        )
-        XCTAssertEqual(result, .missingModifier)
+        ])
+        XCTAssertTrue(registry.isTapInstalled)
+        registry.stop()
+        XCTAssertFalse(registry.isTapInstalled)
     }
 }

@@ -7,6 +7,7 @@ public enum AutoSaveFormat: String, Codable, CaseIterable, Sendable {
     case md
     case srt
     case vtt
+    case dapt
     case json
 
     public var displayName: String {
@@ -15,11 +16,14 @@ public enum AutoSaveFormat: String, Codable, CaseIterable, Sendable {
         case .md: return "Markdown (.md)"
         case .srt: return "SRT Subtitles (.srt)"
         case .vtt: return "WebVTT (.vtt)"
+        case .dapt: return "DAPT Transcript (.dapt.xml)"
         case .json: return "JSON (.json)"
         }
     }
 
-    public var fileExtension: String { rawValue }
+    public var fileExtension: String {
+        self == .dapt ? "dapt.xml" : rawValue
+    }
 }
 
 /// Distinguishes transcription vs meeting auto-save settings.
@@ -48,26 +52,14 @@ public enum AutoSaveScope: String, Sendable {
         }
     }
 
-    public var includeTimestampsKey: String {
-        switch self {
-        case .transcription: return "autoSaveIncludeTimestamps"
-        case .meeting: return "meetingAutoSaveIncludeTimestamps"
-        }
-    }
+}
 
-    public var includeSpeakersKey: String {
-        switch self {
-        case .transcription: return "autoSaveIncludeSpeakers"
-        case .meeting: return "meetingAutoSaveIncludeSpeakers"
-        }
-    }
-
-    public var includeMetadataKey: String {
-        switch self {
-        case .transcription: return "autoSaveIncludeMetadata"
-        case .meeting: return "meetingAutoSaveIncludeMetadata"
-        }
-    }
+/// Outcome of attempting an automatic export.
+public enum AutoSaveResult: Equatable, Sendable {
+    case disabled
+    case saved
+    case folderUnavailable
+    case failed
 }
 
 /// Automatically saves completed transcriptions to a user-chosen folder.
@@ -94,9 +86,14 @@ public final class AutoSaveService {
     }
 
     /// Save the transcription if auto-save is enabled for the given scope.
-    /// Failures are logged but never surfaced to the user.
-    public func saveIfEnabled(_ transcription: Transcription, scope: AutoSaveScope = .transcription) {
-        guard defaults.bool(forKey: scope.enabledKey) else { return }
+    /// The result lets callers surface failures without making the primary
+    /// transcription or meeting save fail.
+    @discardableResult
+    public func saveIfEnabled(
+        _ transcription: Transcription,
+        scope: AutoSaveScope = .transcription
+    ) -> AutoSaveResult {
+        guard defaults.bool(forKey: scope.enabledKey) else { return .disabled }
         let format = AutoSaveFormat(rawValue: defaults.string(forKey: scope.formatKey) ?? "md") ?? .md
         let operationContext = Observability.childOperationContext()
         guard let folderURL = resolveFolder(scope: scope) else {
@@ -108,7 +105,7 @@ public final class AutoSaveService {
                 outcome: .unavailable,
                 errorType: "folder_unavailable"
             )
-            return
+            return .folderUnavailable
         }
 
         let fileURL = buildFileURL(for: transcription, format: format, in: folderURL)
@@ -117,36 +114,54 @@ public final class AutoSaveService {
             // Ensure the folder still exists
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
+            // Auto-export is always RAW transcript text for every scope — no
+            // timestamps, speaker labels, or metadata header. Users who want
+            // those choose them at manual-export time (the export sheet has the
+            // toggles); auto-export to a watched folder stays clean.
             let contentOptions = TranscriptExportOptions(
-                includeTimestamps: defaults.object(forKey: scope.includeTimestampsKey) as? Bool ?? true,
-                includeSpeakerLabels: defaults.object(forKey: scope.includeSpeakersKey) as? Bool ?? true,
-                includeMetadata: defaults.object(forKey: scope.includeMetadataKey) as? Bool ?? true
+                includeTimestamps: false,
+                includeSpeakerLabels: false,
+                includeMetadata: false
             )
 
             switch format {
-            case .txt: try exportService.exportToTxt(transcription: transcription, url: fileURL, options: contentOptions)
-            case .md: try exportService.exportToMarkdown(transcription: transcription, url: fileURL, options: contentOptions)
+            case .txt:
+                try exportService.exportToTxt(
+                    transcription: transcription,
+                    url: fileURL,
+                    options: contentOptions
+                )
+            case .md:
+                try exportService.exportToMarkdown(
+                    transcription: transcription,
+                    url: fileURL,
+                    options: contentOptions
+                )
             case .srt: try exportService.exportToSRT(transcription: transcription, url: fileURL)
             case .vtt: try exportService.exportToVTT(transcription: transcription, url: fileURL)
+            case .dapt: try exportService.exportToDAPT(transcription: transcription, url: fileURL)
             case .json: try exportService.exportToJSON(transcription: transcription, url: fileURL)
             }
 
-            logger.info("Auto-saved \(scope.rawValue) transcript to \(fileURL.lastPathComponent)")
+            logger.info("auto_save_completed scope=\(scope.rawValue, privacy: .public) format=\(format.rawValue, privacy: .public) outcome=success")
             sendAutoSaveOperation(
                 operationContext: operationContext,
                 scope: scope,
                 format: format,
                 outcome: .success
             )
+            return .saved
         } catch {
-            logger.error("Auto-save failed for \(scope.rawValue): \(error.localizedDescription)")
+            let errorType = Observability.errorType(for: error)
+            logger.error("auto_save_failed scope=\(scope.rawValue, privacy: .public) format=\(format.rawValue, privacy: .public) outcome=failure error_type=\(errorType, privacy: .public)")
             sendAutoSaveOperation(
                 operationContext: operationContext,
                 scope: scope,
                 format: format,
                 outcome: .failure,
-                errorType: Observability.errorType(for: error)
+                errorType: errorType
             )
+            return .failed
         }
     }
 
@@ -160,7 +175,10 @@ public final class AutoSaveService {
 
     /// Resolve the stored bookmark data back to a URL for the given scope.
     /// Re-creates the bookmark if it has gone stale.
-    public static func resolveFolder(scope: AutoSaveScope = .transcription, defaults: UserDefaults = .standard) -> URL? {
+    public nonisolated static func resolveFolder(
+        scope: AutoSaveScope = .transcription,
+        defaults: UserDefaults = .standard
+    ) -> URL? {
         guard let bookmarkData = defaults.data(forKey: scope.folderBookmarkKey) else { return nil }
         var isStale = false
         guard let url = try? URL(
@@ -174,6 +192,31 @@ public final class AutoSaveService {
             }
         }
         return url
+    }
+
+    /// Resolve captured bookmark data without changing the stored bookmark.
+    /// This is useful for asynchronous preflight work whose result may become
+    /// stale while the user chooses a different folder.
+    public nonisolated static func resolveFolder(bookmarkData: Data) -> URL? {
+        var isStale = false
+        return try? URL(
+            resolvingBookmarkData: bookmarkData,
+            bookmarkDataIsStale: &isStale
+        )
+    }
+
+    /// A non-invasive preflight for Settings. The real export remains the
+    /// authoritative write check because availability can change at any time.
+    public nonisolated static func isFolderUsable(_ url: URL) async -> Bool {
+        await Task.detached(priority: .utility) {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue
+            else {
+                return false
+            }
+            return FileManager.default.isWritableFile(atPath: url.path)
+        }.value
     }
 
     /// Upgraded installs may already have transcription auto-save configured before

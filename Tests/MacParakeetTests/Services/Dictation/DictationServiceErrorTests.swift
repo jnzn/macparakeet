@@ -11,6 +11,9 @@ final class DictationServiceErrorTests: XCTestCase {
     func testSTTErrorDescriptions() {
         let errors: [(STTError, String)] = [
             (.engineNotRunning, "Speech engine is not running"),
+            (.engineStartFailed("initialization failed"), "Failed to start speech engine: initialization failed"),
+            (.engineBusy, "Speech engine is busy. Try again after the current transcription finishes."),
+            (.modelDownloadFailed, "Speech model isn't downloaded yet — check your internet connection and try again."),
             (.modelNotLoaded, "STT model not loaded"),
             (.outOfMemory, "Out of memory during transcription"),
             (.transcriptionFailed("bad audio"), "Transcription failed: bad audio"),
@@ -32,6 +35,9 @@ final class DictationServiceErrorTests: XCTestCase {
             (.unsupportedFormat("xyz"), "Unsupported audio format: xyz"),
             (.fileTooLarge("2GB"), "File too large: 2GB"),
             (.insufficientSamples, "Recording too short"),
+            (.inputUnavailable(.engineStartFailed), "Microphone failed to start. Try again."),
+            (.inputUnavailable(.noInputBuffers), "No microphone input detected. Check your input device and try again."),
+            (.inputUnavailable(.silentInput), "No microphone signal detected. Check your input device and try again."),
         ]
 
         for (error, expected) in errors {

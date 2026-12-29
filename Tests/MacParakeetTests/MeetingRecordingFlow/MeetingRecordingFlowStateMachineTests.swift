@@ -12,6 +12,32 @@ final class MeetingRecordingFlowStateMachineTests: XCTestCase {
         XCTAssertEqual(effects, [.checkPermissions])
     }
 
+    func testIsCapturingIsFalseOnceStoppingSoMenuOffersStart() {
+        // Regression: the menu-bar "Start/Stop Recording" label tracks active
+        // capture. Once the user stops, the flow enters `.stopping` (audio
+        // finalize) then `.idle` (background transcription) — in both the menu
+        // must read "Start Recording", not "Stop". Bug: it read "Stop" during
+        // the post-stop processing window because `isMeetingRecordingActive`
+        // (used for the label) counted `.stopping` as active.
+        var machine = MeetingRecordingFlowStateMachine()
+        XCTAssertFalse(machine.state.isCapturing)  // idle
+
+        _ = machine.handle(.startRequested)        // checkingPermissions
+        XCTAssertTrue(machine.state.isCapturing)
+        _ = machine.handle(.permissionsGranted(generation: machine.generation))  // starting
+        XCTAssertTrue(machine.state.isCapturing)
+        _ = machine.handle(.recordingStarted(generation: machine.generation))    // recording
+        XCTAssertTrue(machine.state.isCapturing)
+
+        _ = machine.handle(.stopRequested)         // stopping (audio finalize)
+        XCTAssertEqual(machine.state, .stopping)
+        XCTAssertFalse(machine.state.isCapturing, "menu must offer Start during post-capture finalize")
+
+        _ = machine.handle(.handedOffToBackground(generation: machine.generation))  // idle (transcribing)
+        XCTAssertEqual(machine.state, .idle)
+        XCTAssertFalse(machine.state.isCapturing)
+    }
+
     func testStopRequestedWhileIdleIsNoOp() {
         // Invariant: `.stopRequested` from `.idle` must be a no-op — a stop
         // must NEVER start a recording. (Privacy fix: a blind toggle would
@@ -22,8 +48,9 @@ final class MeetingRecordingFlowStateMachineTests: XCTestCase {
 
         XCTAssertEqual(machine.state, .idle)
         XCTAssertTrue(effects.isEmpty)
-        XCTAssertEqual(machine.generation, 0,
-                       "No generation bump means no recording was started")
+        XCTAssertEqual(
+            machine.generation, 0,
+            "No generation bump means no recording was started")
     }
 
     func testPermissionDeniedReturnsToIdleAndPresentsAlert() {
@@ -49,11 +76,14 @@ final class MeetingRecordingFlowStateMachineTests: XCTestCase {
         )
     }
 
-    func testStopWhileStartingQueuesPendingStop() {
+    func testStopWhileStartingDefersHandoffUntilRecordingStarted() {
         var machine = MeetingRecordingFlowStateMachine()
         _ = machine.handle(.startRequested)
         _ = machine.handle(.permissionsGranted(generation: 1))
 
+        // Stop arrived before the recording confirmed start — there is
+        // nothing to hand off yet, so the effect is deferred until
+        // `.recordingStarted` arrives (see testPendingStopHandsOffOnceRecordingStarts).
         let effects = machine.handle(.stopRequested)
 
         XCTAssertEqual(machine.state, .stopping)
@@ -129,7 +159,7 @@ final class MeetingRecordingFlowStateMachineTests: XCTestCase {
         let effects = machine.handle(.handedOffToBackground(generation: 1))
 
         XCTAssertEqual(machine.state, .idle)
-        XCTAssertEqual(effects, [.hidePill, .updateMenuBar(.idle)])
+        XCTAssertEqual(effects, [.showSavedCompletion, .updateMenuBar(.idle)])
     }
 
     /// The core concurrency guarantee: once a stopped meeting is handed to the
@@ -182,6 +212,22 @@ final class MeetingRecordingFlowStateMachineTests: XCTestCase {
         var machine = MeetingRecordingFlowStateMachine()
         _ = machine.handle(.startRequested)
         _ = machine.handle(.permissionsGranted(generation: 1))
+
+        let effects = machine.handle(.startFailed(generation: 1, message: "No mic"))
+
+        XCTAssertEqual(machine.state, .finishing(outcome: .error("No mic")))
+        XCTAssertEqual(
+            effects,
+            [.showError("No mic"), .updateMenuBar(.idle), .startAutoDismissTimer(seconds: 5)]
+        )
+    }
+
+    func testStartFailureAfterDeferredStopShowsErrorInsteadOfStickingInStopping() {
+        var machine = MeetingRecordingFlowStateMachine()
+        _ = machine.handle(.startRequested)
+        _ = machine.handle(.permissionsGranted(generation: 1))
+        XCTAssertEqual(machine.handle(.stopRequested), [])
+        XCTAssertEqual(machine.state, .stopping)
 
         let effects = machine.handle(.startFailed(generation: 1, message: "No mic"))
 

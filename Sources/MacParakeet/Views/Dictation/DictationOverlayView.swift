@@ -210,8 +210,43 @@ private struct NoSpeechLightDrift: View {
     }
 }
 
+/// Side inset for the dictation capsule. Persistent recording and cancelled/Undo
+/// match the 7pt vertical pad so end controls sit in the hemispheres.
+/// Hold-to-talk keeps the wider 16pt cluster; command recording stays a card.
+enum DictationOverlayChrome {
+    static let compactSideInset: CGFloat = 7
+    static let wideSideInset: CGFloat = 16
+    static let iconSideInset: CGFloat = 10
+
+    static func horizontalPadding(
+        state: DictationOverlayViewModel.OverlayState,
+        sessionKind: DictationOverlayViewModel.SessionKind,
+        recordingMode: FnKeyStateMachine.RecordingMode,
+        isReady: Bool,
+        isIconOnly: Bool,
+        isNoSpeechExpanded: Bool
+    ) -> CGFloat {
+        if isReady { return compactSideInset }
+        if isIconOnly || isNoSpeechExpanded { return iconSideInset }
+        switch state {
+        case .cancelled:
+            return compactSideInset
+        case .recording:
+            guard sessionKind != .command else { return wideSideInset }
+            return recordingMode == .holdToTalk ? wideSideInset : compactSideInset
+        default:
+            return wideSideInset
+        }
+    }
+}
+
 /// The dictation overlay — compact dark capsule during dictation, wider card for errors.
 struct DictationOverlayView: View {
+    /// Pill shape change between states. On a push-to-talk release the pill
+    /// starts collapsing when the stop tail begins, so this should cover the
+    /// tail and land about when the stop does.
+    static let stateTransitionSeconds: Double = 0.25
+
     @Bindable var viewModel: DictationOverlayViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -221,6 +256,11 @@ struct DictationOverlayView: View {
     /// + "more audio please" label fade in. Reset whenever the pill state changes.
     @State private var noSpeechExpanded: Bool = false
 
+    /// Natural (unclamped) height of the live-transcript text, measured off the
+    /// rendered `Text`. Lets the readout card hug short content instead of
+    /// stranding the first words at the bottom of a fixed three-line box.
+    @State private var liveTranscriptContentHeight: CGFloat = 0
+
     /// Align tooltip above the hovered button: leading for cancel, trailing for stop.
     private var tooltipAlignment: Alignment {
         if isCancelHovered { return .leading }
@@ -229,139 +269,26 @@ struct DictationOverlayView: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
-            // Streaming partial transcript bubble — grows upward from the pill
-            // as the streaming ASR pipeline emits text. Empty when streaming is
-            // disabled or before any speech is detected.
-            streamingBubble
-
-            // Tooltip — changes per hovered element via NSTrackingArea
-            tooltipLabel
-                .frame(maxWidth: .infinity, alignment: tooltipAlignment)
-                .padding(.horizontal, 30)
-                .opacity(viewModel.isHovered && viewModel.hoverTooltip != nil ? 1 : 0)
-                .animation(.easeInOut(duration: 0.15), value: viewModel.isHovered)
-                .animation(.easeInOut(duration: 0.1), value: viewModel.hoverTooltip)
-                .frame(height: 36)
-
-            // Content with state-appropriate shape
-            if let caption = viewModel.processingLoadCaption {
-                LoadingCaptionView(caption: caption)
-                    .transition(LoadingCaptionView.transition(reduceMotion: reduceMotion))
-                    .padding(.bottom, 2)
+        // Stacked outward from the pill, so a top-anchored overlay mirrors
+        // the bottom layout: tooltip farthest from the pill, pill on the edge.
+        VStack(spacing: 4) {
+            if viewModel.anchorsToTop {
+                overlayContent
+                liveTranscriptPreviewPanel
+                loadingCaption
+                hoverTooltipRow
+            } else {
+                hoverTooltipRow
+                loadingCaption
+                liveTranscriptPreviewPanel
+                overlayContent
             }
-
-            overlayContent
         }
-        .padding(.bottom, 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .padding(viewModel.anchorsToTop ? .top : .bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: viewModel.anchorsToTop ? .top : .bottom)
         .animation(.easeInOut(duration: 0.22), value: viewModel.processingLoadCaption)
         .onChange(of: viewModel.pillStateKey) { _, newKey in
             handlePillStateChange(to: newKey)
-        }
-    }
-
-    private var overlayGlassTintColor: Color {
-        Color(red: 0.05, green: 0.05, blue: 0.07).opacity(0.55)
-    }
-
-    private var overlayHighlightGradient: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color.white.opacity(0.15),
-                Color.white.opacity(0.05),
-                Color.clear,
-            ],
-            startPoint: .top,
-            endPoint: .center
-        )
-    }
-
-    private func glassCapsuleBackground(
-        strokeOpacity: Double = 0.12,
-        shadowOpacity: Double = 0.32,
-        shadowRadius: CGFloat = 18,
-        shadowY: CGFloat = 10
-    ) -> some View {
-        Capsule()
-            .fill(.ultraThinMaterial)
-            .overlay(Capsule().fill(overlayHighlightGradient))
-            .overlay(Capsule().fill(overlayGlassTintColor))
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.6)
-            )
-            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
-    }
-
-    private func glassRoundedRectBackground(
-        cornerRadius: CGFloat,
-        strokeOpacity: Double = 0.12,
-        shadowOpacity: Double = 0.32,
-        shadowRadius: CGFloat = 18,
-        shadowY: CGFloat = 10
-    ) -> some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(.ultraThinMaterial)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(overlayHighlightGradient)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(overlayGlassTintColor)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.6)
-            )
-            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowY)
-    }
-
-    /// Black translucent bubble that appears above the dictation pill during
-    /// streaming dictation. Word-wraps up to 1/4 screen width; height grows
-    /// freely. Visible only while text is non-empty.
-    @ViewBuilder
-    private var streamingBubble: some View {
-        let text = viewModel.streamingPartialText
-        let micName = viewModel.inputDeviceName
-        let isRecording: Bool = { if case .recording = viewModel.state { return true } else { return false } }()
-        let maxWidth = (NSScreen.main?.visibleFrame.width ?? 1440) * 0.25
-
-        // While recording, show the bubble with the active mic name as a header;
-        // the live streaming transcript fills in below it as the user speaks.
-        if isRecording, !micName.isEmpty || !text.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                if !micName.isEmpty {
-                    Label(micName, systemImage: "mic.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-                if !text.isEmpty {
-                    Text(text)
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.95))
-                        .multilineTextAlignment(.leading)
-                        .lineSpacing(2)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(maxWidth: maxWidth, alignment: .leading)
-            .background(
-                glassRoundedRectBackground(
-                    cornerRadius: 14,
-                    strokeOpacity: 0.1,
-                    shadowOpacity: 0.28,
-                    shadowRadius: 14,
-                    shadowY: 8
-                )
-            )
-            .transition(.opacity)
-        } else {
-            Color.clear.frame(height: 0)
         }
     }
 
@@ -417,12 +344,20 @@ struct DictationOverlayView: View {
             // smaller and lighter than the 46×46 processing / noSpeech
             // circles, reinforcing that `.ready` is a brief, poised pause
             // rather than active work.
-            let horizontalPadding: CGFloat = {
-                if isReady { return 7 }
-                if isIconOnly { return 10 }
-                if isNoSpeechExpanded { return 10 }
-                return 16
-            }()
+            //
+            // Persistent dictation recording and cancelled/Undo use the same
+            // 7pt side inset as the vertical padding so end controls sit in
+            // the capsule hemispheres. Hold-to-talk has no end circles and
+            // looked right at 16pt, so it stays wide. Command recording
+            // keeps 16pt — it's a text card.
+            let horizontalPadding = DictationOverlayChrome.horizontalPadding(
+                state: viewModel.state,
+                sessionKind: viewModel.sessionKind,
+                recordingMode: viewModel.recordingMode,
+                isReady: isReady,
+                isIconOnly: isIconOnly,
+                isNoSpeechExpanded: isNoSpeechExpanded
+            )
             let verticalPadding: CGFloat = {
                 if isReady { return 7 }
                 if isIconOnly { return 10 }
@@ -447,7 +382,7 @@ struct DictationOverlayView: View {
                         .overlay(NoSpeechLightDrift(active: isNoSpeechExpanded))
                         .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
                 )
-                .animation(.easeInOut(duration: 0.25), value: viewModel.pillStateKey)
+                .animation(.easeInOut(duration: Self.stateTransitionSeconds), value: viewModel.pillStateKey)
                 .animation(.easeOut(duration: 0.45), value: noSpeechExpanded)
         }
     }
@@ -496,7 +431,7 @@ struct DictationOverlayView: View {
                 EmptyView()
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: viewModel.pillStateKey)
+        .animation(.easeInOut(duration: Self.stateTransitionSeconds), value: viewModel.pillStateKey)
     }
 
     // MARK: - Ready State
@@ -541,6 +476,184 @@ struct DictationOverlayView: View {
 
     private var isStopHovered: Bool {
         viewModel.hoverTooltip?.contains("Stop") == true
+    }
+
+    /// The visible slice of the (already stabilized) live transcript: a generous
+    /// word-bounded tail — enough to overflow the bottom-anchored readout so the
+    /// top fade always has a line to dissolve, and never cut mid-word. The
+    /// stabilizer upstream guarantees the body does not churn, so this can stay a
+    /// plain tail; the readout shows the most recent lines and fades the rest.
+    private var liveTranscriptPreview: String? {
+        guard case .recording = viewModel.state else { return nil }
+        guard viewModel.sessionKind == .dictation else { return nil }
+        let tail = Self.wordBoundedSuffix(
+            of: viewModel.liveTranscript,
+            maxCharacters: Self.liveTranscriptPreviewCharacterBudget
+        )
+        let words = tail.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return nil }
+        return words.suffix(Self.liveTranscriptPreviewWordLimit).joined(separator: " ")
+    }
+
+    /// Active microphone shown above the live preview while dictating.
+    private var liveInputDeviceName: String? {
+        guard case .recording = viewModel.state, viewModel.sessionKind == .dictation,
+            !viewModel.inputDeviceName.isEmpty
+        else { return nil }
+        return viewModel.inputDeviceName
+    }
+
+    /// Visual metrics for the live preview, keyed off the user's size choice.
+    /// Width stays fixed (the floating panel is 300pt wide and the shadow must
+    /// not clip); the type scale, line spacing, vertical breathing room, and the
+    /// readout viewport height grow with size. `visibleHeight` is sized for
+    /// roughly three lines so older lines have room to rise and fade at the top.
+    private var previewMetrics: (font: CGFloat, lineSpacing: CGFloat, verticalPadding: CGFloat, visibleHeight: CGFloat) {
+        switch viewModel.previewTextSize {
+        case .small:
+            return (13, 1, 8, 50)
+        case .medium:
+            return (16, 2, 9, 62)
+        case .large:
+            return (19, 3, 11, 76)
+        }
+    }
+
+    @ViewBuilder
+    private var liveTranscriptPreviewPanel: some View {
+        let micName = liveInputDeviceName
+        if liveTranscriptPreview != nil || micName != nil {
+            let metrics = previewMetrics
+            // Content-hugging, bottom-anchored rolling readout. A short
+            // transcript shows in a snug card (height == its own text) so the
+            // first few words never sit stranded at the bottom of a tall empty
+            // box; once the text grows past ~three lines the card caps at
+            // `visibleHeight`, scrolls to keep the newest line pinned, and fades
+            // older lines at the top. The whole stack is bottom-anchored, so the
+            // animated height change reads as the card growing upward while the
+            // newest line stays put. Display-only — never steals events from the
+            // pill below.
+            let measured = liveTranscriptContentHeight
+            let viewportHeight = min(
+                measured > 0 ? measured : metrics.font * 1.4,
+                metrics.visibleHeight
+            )
+            let isOverflowing = measured > metrics.visibleHeight + 1
+            // Bottom-anchored clipped readout — deliberately NOT a ScrollView.
+            // The text is measured at its natural height, then clipped to
+            // `viewportHeight` with bottom alignment: the newest line stays
+            // pinned to the bottom while older lines slide up and past the top
+            // edge. A ScrollView scrolled to its bottom can strand short text
+            // against the bottom of an over-tall viewport — and because its
+            // scroll offset is independent state, it "doesn't recover." A fixed
+            // bottom-aligned frame is a pure function of (content, viewport) and
+            // cannot reach that stuck state.
+            VStack(spacing: 5) {
+            if let micName {
+                Label(micName, systemImage: "mic.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .frame(width: 252, alignment: .center)
+            }
+            if let liveTranscriptPreview {
+            Text(liveTranscriptPreview)
+                .font(.system(size: metrics.font, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineSpacing(metrics.lineSpacing)
+                .multilineTextAlignment(.leading)
+                // Pin the width and force full vertical height *before* measuring
+                // so the text wraps at 252 and reports its true multi-line height.
+                // (Without this the text would lay out on one infinite-width line
+                // and the viewport frame below would simply truncate it.)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 252, alignment: .leading)
+                // Measure the text's natural (unclamped) height so the card can
+                // hug it; the reported height is independent of the clamped
+                // viewport below, so there is no layout feedback loop.
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: LiveTranscriptHeightKey.self,
+                            value: geo.size.height
+                        )
+                    }
+                )
+                .frame(width: 252, height: viewportHeight, alignment: .bottom)
+                .clipped()
+                .onPreferenceChange(LiveTranscriptHeightKey.self) { height in
+                    liveTranscriptContentHeight = height
+                }
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            // Fade the top edge only once the text overflows the
+                            // cap, so a snug one- or two-line readout never dims
+                            // its own first line.
+                            .init(color: isOverflowing ? .clear : .black, location: 0),
+                            .init(color: .black, location: 0.22),
+                            .init(color: .black, location: 1)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, metrics.verticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(DesignSystem.Colors.pillBackground.opacity(0.86))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(DesignSystem.Colors.pillBorder.opacity(0.42), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+            )
+            .allowsHitTesting(false)
+            .accessibilityLabel(liveTranscriptPreview ?? micName ?? "")
+            // Drop the measured height when the readout leaves the screen so the
+            // next dictation starts snug from one line rather than inheriting the
+            // previous session's tall viewport (which would strand the first
+            // words at the bottom for a frame).
+            .onDisappear { liveTranscriptContentHeight = 0 }
+            .padding(.bottom, 2)
+            // Grow/shrink the card smoothly as lines arrive (or the size
+            // changes live in Settings) instead of snapping between heights.
+            .animation(.easeInOut(duration: 0.18), value: viewportHeight)
+            .animation(.easeInOut(duration: 0.2), value: viewModel.previewTextSize)
+            .transition(
+                .move(edge: viewModel.anchorsToTop ? .top : .bottom)
+                    .combined(with: .opacity)
+                    .animation(.easeInOut(duration: 0.16))
+            )
+        }
+    }
+
+    private static let liveTranscriptPreviewWordLimit = 45
+    private static let liveTranscriptPreviewCharacterBudget = 1_200
+
+    /// Carries the live-transcript text's natural height up to the panel so the
+    /// readout card can hug short content and cap tall content.
+    private struct LiveTranscriptHeightKey: PreferenceKey {
+        static let defaultValue: CGFloat = 0
+        static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+            value = max(value, nextValue())
+        }
+    }
+
+    private static func wordBoundedSuffix(of text: String, maxCharacters: Int) -> Substring {
+        guard maxCharacters > 0 else { return text[text.endIndex...] }
+        guard let start = text.index(text.endIndex, offsetBy: -maxCharacters, limitedBy: text.startIndex) else {
+            return text[...]
+        }
+        guard start != text.startIndex else { return text[...] }
+
+        let rawTail = text[start...]
+        guard rawTail.first?.isWhitespace != true else { return rawTail }
+        guard let firstWhitespace = rawTail.firstIndex(where: \.isWhitespace) else { return rawTail }
+        return rawTail[firstWhitespace...]
     }
 
     private var recordingContent: some View {
@@ -621,7 +734,13 @@ struct DictationOverlayView: View {
                     .frame(width: 24, height: 24)
 
                 Circle()
-                    .trim(from: 0, to: CGFloat(viewModel.cancelTimeRemaining / 5.0))
+                    .trim(
+                        from: 0,
+                        to: CGFloat(
+                            viewModel.cancelTimeRemaining
+                                / (viewModel.cancelCountdownDuration > 0 ? viewModel.cancelCountdownDuration : 1.0)
+                        )
+                    )
                     .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                     .frame(width: 24, height: 24)
                     .rotationEffect(.degrees(-90))
@@ -785,6 +904,15 @@ struct DictationOverlayView: View {
     private func errorInfo(_ message: String) -> (title: String, subtitle: String) {
         let lower = message.lowercased()
 
+        if lower.contains("permission") || lower.contains("access") {
+            if lower.contains("copied to clipboard") || lower.contains("cmd+v") {
+                return ("Permission Required", "Copied to clipboard. Enable Accessibility or press Cmd+V now.")
+            }
+            return ("Permission Required", "Grant access in System Settings > Privacy & Security.")
+        }
+        if lower.contains("microphone") || lower.contains("audio input") {
+            return ("Microphone Unavailable", "Check your mic connection or select a different input.")
+        }
         if lower.contains("stt") || lower.contains("speech engine") || lower.contains("engine")
             || lower.contains("model not loaded")
             || lower.contains("failed to start") {
@@ -793,15 +921,6 @@ struct DictationOverlayView: View {
         if lower.contains("couldn't hear") || lower.contains("empty")
             || lower.contains("too short") || lower.contains("insufficient") {
             return ("No Speech Detected", "Try speaking louder or holding a bit longer.")
-        }
-        if lower.contains("microphone") || lower.contains("audio input") {
-            return ("Microphone Unavailable", "Check your mic connection or select a different input.")
-        }
-        if lower.contains("permission") || lower.contains("access") {
-            if lower.contains("copied to clipboard") || lower.contains("cmd+v") {
-                return ("Permission Required", "Copied to clipboard. Enable Accessibility or press Cmd+V now.")
-            }
-            return ("Permission Required", "Grant access in System Settings > Privacy & Security.")
         }
         if lower.contains("copied to clipboard") || lower.contains("cmd+v") {
             return ("Copied to Clipboard", "Auto-paste wasn't available. Press Cmd+V where you want the text.")
@@ -833,6 +952,28 @@ struct DictationOverlayView: View {
         let title = "Something Went Wrong"
         let subtitle = message.count > 60 ? String(message.prefix(57)) + "..." : message
         return (title, subtitle)
+    }
+
+    /// Fixed-height hover tooltip slot, aligned over the hovered button.
+    private var hoverTooltipRow: some View {
+        tooltipLabel
+            .frame(maxWidth: .infinity, alignment: tooltipAlignment)
+            .padding(.horizontal, 30)
+            .opacity(viewModel.isHovered && viewModel.hoverTooltip != nil ? 1 : 0)
+            .animation(.easeInOut(duration: 0.15), value: viewModel.isHovered)
+            .animation(.easeInOut(duration: 0.1), value: viewModel.hoverTooltip)
+            .frame(height: 36)
+    }
+
+    @ViewBuilder
+    private var loadingCaption: some View {
+        if let caption = viewModel.processingLoadCaption {
+            LoadingCaptionView(caption: caption)
+                .transition(
+                    LoadingCaptionView.transition(reduceMotion: reduceMotion, anchorsToTop: viewModel.anchorsToTop)
+                )
+                .padding(viewModel.anchorsToTop ? .top : .bottom, 2)
+        }
     }
 
     /// Tooltip bubble with dark background — readable over any content

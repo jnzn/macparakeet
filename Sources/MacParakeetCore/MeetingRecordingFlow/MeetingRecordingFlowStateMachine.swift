@@ -16,6 +16,22 @@ public enum MeetingRecordingFlowState: Equatable, Sendable {
     /// it runs detached so a new recording can start immediately.
     case stopping
     case finishing(outcome: MeetingRecordingFlowFinishOutcome)
+
+    /// Whether microphone/system capture is actively running (or spinning up).
+    /// Drives the menu-bar Start/Stop label: it is **false** during `.stopping`
+    /// (post-capture audio finalize/handoff) and `.finishing`, so once the user
+    /// has stopped, the menu offers "Start Recording" again — the just-ended
+    /// meeting finalizes and transcribes in the background. Distinct from the
+    /// broader `MeetingRecordingFlowCoordinator.isMeetingRecordingActive`, which
+    /// also covers `.stopping` for internal gating.
+    public var isCapturing: Bool {
+        switch self {
+        case .checkingPermissions, .starting, .recording:
+            return true
+        case .idle, .stopping, .finishing:
+            return false
+        }
+    }
 }
 
 public enum MeetingRecordingFlowFinishOutcome: Equatable, Sendable {
@@ -57,6 +73,11 @@ public enum MeetingRecordingFlowEffect: Equatable, Sendable {
     case showError(String)
     case cancelRecording
     case hidePill
+    /// Successful stop: the recording is durably saved + queued and the flow is
+    /// idle (back-to-back can start immediately), but the floating pill plays a
+    /// self-contained "meeting saved" celebration (Metatron bloom → checkmark)
+    /// and self-dismisses, instead of vanishing the instant queueing finishes.
+    case showSavedCompletion
     case updateMenuBar(DictationFlowMenuBarState)
     case presentPermissionAlert(MeetingRecordingPermissionFailure)
     case startAutoDismissTimer(seconds: Double)
@@ -85,6 +106,10 @@ public struct MeetingRecordingFlowStateMachine: Equatable, Sendable {
             guard gen == generation else { return [] }
             state = .idle
             return [.updateMenuBar(.idle), .presentPermissionAlert(reason)]
+
+        case (.checkingPermissions, .stopRequested):
+            state = .idle
+            return [.hidePill, .updateMenuBar(.idle)]
 
         case (.checkingPermissions, .cancelRequested):
             state = .idle
@@ -118,6 +143,8 @@ public struct MeetingRecordingFlowStateMachine: Equatable, Sendable {
 
         case (.stopping, .startFailed(let gen, let message)):
             guard gen == generation else { return [] }
+            // A stop during startup is deferred until `.recordingStarted`, so
+            // no handoff is running and nothing else can leave `.stopping`.
             state = .finishing(outcome: .error(message))
             return [.showError(message), .updateMenuBar(.idle), .startAutoDismissTimer(seconds: 5)]
 
@@ -137,11 +164,13 @@ public struct MeetingRecordingFlowStateMachine: Equatable, Sendable {
         case (.stopping, .handedOffToBackground(let gen)):
             guard gen == generation else { return [] }
             // Audio is finalized and the background processor owns the
-            // transcription. Free the pill and return to idle so the user can
-            // record again immediately; the menu-bar badge reflects the
-            // in-flight job independently.
+            // transcription. The flow itself is idle so the user can record
+            // again immediately; the menu-bar badge reflects the in-flight job
+            // independently. The pill plays its own "meeting saved" bloom ->
+            // checkmark celebration and self-dismisses, instead of vanishing
+            // the instant queueing finishes.
             state = .idle
-            return [.hidePill, .updateMenuBar(.idle)]
+            return [.showSavedCompletion, .updateMenuBar(.idle)]
 
         case (.stopping, .handoffFailed(let gen, let message)):
             guard gen == generation else { return [] }

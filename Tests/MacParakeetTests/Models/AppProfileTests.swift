@@ -2,6 +2,31 @@ import XCTest
 @testable import MacParakeetCore
 
 final class AppProfileTests: XCTestCase {
+    // MARK: - Task 1: sortOrder + Codable
+
+    func testResolveReturnsFirstEnabledMatchBySortOrder() {
+        let a = AppProfile(id: "a", displayName: "A", bundleIDs: ["com.x"], promptOverride: "PA", enabled: true, sortOrder: 0)
+        let b = AppProfile(id: "b", displayName: "B", bundleIDs: ["com.x"], promptOverride: "PB", enabled: true, sortOrder: 1)
+        let resolved = AppProfile.resolve(bundleID: "com.x", from: [a, b])
+        XCTAssertEqual(resolved?.id, "a")
+    }
+
+    func testResolveSkipsDisabled() {
+        let a = AppProfile(id: "a", displayName: "A", bundleIDs: ["com.x"], promptOverride: "PA", enabled: false, sortOrder: 0)
+        let b = AppProfile(id: "b", displayName: "B", bundleIDs: ["com.x"], promptOverride: "PB", enabled: true, sortOrder: 1)
+        XCTAssertEqual(AppProfile.resolve(bundleID: "com.x", from: [a, b])?.id, "b")
+    }
+
+    func testCodableRoundTripPreservesBundleIDs() throws {
+        let p = AppProfile(id: "email", displayName: "Email", bundleIDs: ["com.apple.mail", "com.microsoft.Outlook"], promptOverride: "X {{TRANSCRIPT}}", enabled: true, sortOrder: 3)
+        let data = try JSONEncoder().encode(p)
+        let back = try JSONDecoder().decode(AppProfile.self, from: data)
+        XCTAssertEqual(back, p)
+        XCTAssertEqual(back.bundleIDs, ["com.apple.mail", "com.microsoft.Outlook"])
+    }
+
+    // MARK: - Existing tests
+
     func testResolveReturnsMatchingProfile() {
         let profiles: [AppProfile] = [
             AppProfile(id: "mail", displayName: "Mail", bundleIDs: ["com.apple.mail"], promptOverride: "mail prompt"),
@@ -60,16 +85,15 @@ final class AppProfileTests: XCTestCase {
     }
 
     func testShippedDefaultsCoverExpectedApps() {
-        // Sanity: the hardcoded defaults have entries for the apps the MVP targets.
+        // Sanity: the 3 generic committed samples cover their bundle IDs.
+        // (The user's real per-app prompts are in the gitignored local seed.)
         let expectedBundleIDs = [
             "com.apple.mail",
             "com.microsoft.Outlook",
             "md.obsidian",
-            "com.microsoft.teams2",
+            "com.apple.Notes",
+            "com.tinyspeck.slackmacgap",
             "com.apple.MobileSMS",
-            "com.apple.Terminal",
-            "com.googlecode.iterm2",
-            "com.apple.dt.Xcode",
         ]
 
         for bundleID in expectedBundleIDs {
@@ -80,16 +104,11 @@ final class AppProfileTests: XCTestCase {
         }
     }
 
-    func testTerminalAndIDEAreSeparateProfiles() {
-        // Terminal apps get a heavy-weight transliteration prompt; code
-        // editors get a lighter prompt that avoids mangling prose comments.
-        // They must NOT resolve to the same profile ID.
-        let terminalID = AppProfile.resolve(bundleID: "com.apple.Terminal")?.id
-        let xcodeID = AppProfile.resolve(bundleID: "com.apple.dt.Xcode")?.id
-
-        XCTAssertEqual(terminalID, "terminal")
-        XCTAssertEqual(xcodeID, "ide")
-        XCTAssertNotEqual(terminalID, xcodeID)
+    func testGenericDefaultsHaveThreeSamples() {
+        // The committed repo ships exactly 3 generic starter samples.
+        // Real per-app prompts live in the gitignored local seed.
+        XCTAssertEqual(AppProfile.defaults.count, 3)
+        XCTAssertTrue(AppProfile.defaults.allSatisfy { $0.id.hasPrefix("sample-") })
     }
 
     func testShippedDefaultsHaveUniqueIDs() {
