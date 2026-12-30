@@ -1,12 +1,21 @@
-<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
     <title>MacParakeet PDX Edition</title>
     <link>https://github.com/jnzn/macparakeet/releases</link>
     <sparkle:bundleIdentifier>com.macparakeet.pdx</sparkle:bundleIdentifier>
+    <item>
+      <title>0.9.9-pdx</title>
+      <link>https://github.com/jnzn/macparakeet/releases/tag/v0.9.9-pdx</link>
+      <pubDate>Wed, 30 Dec 2026 01:09:56 +0000</pubDate>
+      <sparkle:version>20261230010650</sparkle:version>
+      <sparkle:shortVersionString>0.9.9-pdx</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/jnzn/macparakeet/releases/download/v0.9.9-pdx/MacParakeet-PDX-Edition-0.9.9-pdx.zip" length="157885102" type="application/octet-stream" sparkle:edSignature="lA4DeUOHHeW5PVIXrZz4VBjxqDgbga5y+zPOmdJb0P0fb1Nw23SVIXc9/tBQCLfYJnKIX2HI+/2Gqa5ztZjKAg=="></enclosure>
+    </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: s48c88ORg8sSGXqv7gRJY6VRLS9O9BhuIm6ZGcZyx4FFetPphfMGNOGOSehNq2r7OI3Be6AdZskuG//+cNJdAA==
-length: 592
+edSignature: uzSUHkX8dK1wLrjNQCLbeTb1vMboHMW4kvqDg2T1SIBPIBxDDc2QNaD9sHmxMRAmcAkSkurL0UnyNfTJrNGWBg==
+length: 1284
 -->
