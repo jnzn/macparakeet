@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>MacParakeet PDX Edition</title>
+    <link>https://github.com/jnzn/macparakeet/releases</link>
+    <sparkle:bundleIdentifier>com.macparakeet.pdx</sparkle:bundleIdentifier>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: s48c88ORg8sSGXqv7gRJY6VRLS9O9BhuIm6ZGcZyx4FFetPphfMGNOGOSehNq2r7OI3Be6AdZskuG//+cNJdAA==
+length: 592
+-->
