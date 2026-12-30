@@ -94,3 +94,25 @@ fight the fork's implementation — do not re-evaluate.
 
 - `d3e4c070` refactor(settings): focus Capture tab around workflows — UI refactor; revisit only if the fork reworks Settings.
 - `#382` / `#386` / `#388` / `#389` Meetings-page UI features — depends on how far the fork's Meetings UI has diverged.
+
+## PDX updates
+
+The PDX bundle checks the signed `appcast.xml` on the fork's `pdx-updates`
+branch. Sparkle prompts before installation and defers installing while
+capture or transcription is active. The first updater-enabled build is
+installed manually. Release ZIPs live on GitHub Releases.
+
+For a public release, build the PDX ZIP with
+`BUNDLE_LOCAL_PROFILE_SEED=0 VERSION=<version> scripts/dev/build_and_package_pdx.sh`.
+After testing the ZIP, attach that exact archive to a GitHub Release tagged
+`v<version>`. Use Sparkle's release tooling to sign the archive and generate
+the feed on the Mac with the `com.macparakeet.pdx` Keychain update key:
+
+```sh
+SPARKLE_SIGN_UPDATE=/path/to/Sparkle/bin/sign_update \
+  python3 scripts/dist/make_pdx_appcast.py /path/to/PDX.zip v<version> /tmp/appcast.xml
+```
+
+Publish the generated XML unchanged as `appcast.xml` on `pdx-updates` after
+the release asset is downloadable. The repository receives the feed and
+release archive. The private update key stays in the publisher's Keychain.

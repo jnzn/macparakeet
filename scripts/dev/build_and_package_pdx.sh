@@ -18,10 +18,14 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
 
-VERSION="${VERSION:-0.9.1-pdx}"
+VERSION="${VERSION:-0.9.8-pdx}"
 APP_NAME="MacParakeet (PDX Edition)"
 BUNDLE_ID="com.macparakeet.pdx"
 IDENTITY="MacParakeet PDX"
+SIGN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+sign_pdx() {
+  /usr/bin/codesign --force --keychain "$SIGN_KEYCHAIN" --sign "$IDENTITY" "$@"
+}
 DERIVED="/tmp/mp-pdx-dist"
 HELPERS="/tmp/mp-pdx-helpers"
 ECHO_SEED="$HOME/Library/Application Support/MacParakeetPDXBuild/localvqe"
@@ -77,19 +81,20 @@ fi
 echo "[2/5] Signing '$APP_NAME' with '$IDENTITY' (inside-out)…"
 APP="$SRC"
 xattr -cr "$APP"
+sign_pdx --deep "$APP/Contents/Frameworks/Sparkle.framework"
 # Frameworks dylibs (liblocalvqe + libggml*)
 find "$APP/Contents/Frameworks" -type f -name "*.dylib" -print0 \
-  | while IFS= read -r -d '' f; do codesign --force --sign "$IDENTITY" "$f"; done
+  | while IFS= read -r -d '' f; do sign_pdx "$f"; done
 # Loose helper executables in Resources (ffmpeg, yt-dlp, node, nested bundle binaries)
 find "$APP/Contents/Resources" -type f -perm -111 -print0 \
-  | while IFS= read -r -d '' f; do codesign --force --sign "$IDENTITY" "$f"; done
+  | while IFS= read -r -d '' f; do sign_pdx "$f"; done
 # Bundled CLI
 [[ -f "$APP/Contents/MacOS/macparakeet-cli" ]] \
-  && codesign --force --sign "$IDENTITY" "$APP/Contents/MacOS/macparakeet-cli"
+  && sign_pdx "$APP/Contents/MacOS/macparakeet-cli"
 
 # Outer app (deep catches any remaining nested bundles).
 xattr -cr "$APP"
-codesign --force --deep --sign "$IDENTITY" "$APP"
+sign_pdx "$APP"
 
 echo "[3/5] Verifying signature…"
 codesign --verify --deep --verbose=2 "$APP"

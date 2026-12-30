@@ -96,7 +96,8 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
     /// Number of meetings transcribing in the background, and the flow's own
     /// requested icon state. The displayed icon reconciles both:
     /// recording > processing > flow state.
-    private var processingCount = 0
+    private(set) var processingCount = 0
+    var onCheckForUpdates: (() -> Void)?
     private var flowIconState: BreathWaveIcon.MenuBarState = .idle
 
     init(
@@ -149,6 +150,10 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         self.onShowAboutPanel = onShowAboutPanel
     }
 
+    @objc private func checkForUpdates() {
+        onCheckForUpdates?()
+    }
+
     private static var appDisplayName: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
@@ -188,6 +193,9 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         )
         aboutItem.target = self
         appMenu.addItem(aboutItem)
+        if onCheckForUpdates != nil {
+            appMenu.addItem(makeMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), key: ""))
+        }
         appMenu.addItem(NSMenuItem.separator())
 
         let settingsItem = NSMenuItem(
@@ -587,6 +595,9 @@ final class MenuBarCoordinator: NSObject, NSMenuDelegate {
         )
         settingsItem.target = self
         menu.addItem(settingsItem)
+        if onCheckForUpdates != nil {
+            menu.addItem(makeMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), key: ""))
+        }
 
         menu.addItem(NSMenuItem.separator())
 

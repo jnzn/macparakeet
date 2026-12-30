@@ -1,7 +1,7 @@
 import Foundation
 import MacParakeetCore
 
-/// Runs meeting transcription (and optional Whisper enhancement + AI titling)
+/// Runs meeting transcription (and optional Whisper enhancement)
 /// detached from the meeting flow state machine, so a new recording can start
 /// while a previous one is still being transcribed.
 ///
@@ -16,7 +16,9 @@ final class MeetingBackgroundProcessor {
     private let meetingRecordingSettlement: MeetingRecordingSettlement
     private let transcriptionRepo: TranscriptionRepositoryProtocol
     private let conversationRepo: ChatConversationRepositoryProtocol
-    private var llmService: LLMServiceProtocol?
+    private let ownershipClaimer: any MeetingFinalizationOwnershipClaiming
+    private let onMeetingProcessing: () -> Void
+    private let onMeetingFailed: (UUID) -> Void
     private let onTranscriptionReady: (Transcription) -> Void
     private let onProcessingCountChanged: (Int) -> Void
     private let preparePlayback: @Sendable (MeetingRecordingCapture) async throws -> MeetingRecordingOutput
@@ -29,7 +31,9 @@ final class MeetingBackgroundProcessor {
         meetingRecordingSettlement: MeetingRecordingSettlement,
         transcriptionRepo: TranscriptionRepositoryProtocol,
         conversationRepo: ChatConversationRepositoryProtocol,
-        llmService: LLMServiceProtocol?,
+        ownershipClaimer: any MeetingFinalizationOwnershipClaiming = MeetingRecordingLockFileStore(),
+        onMeetingProcessing: @escaping () -> Void = {},
+        onMeetingFailed: @escaping (UUID) -> Void = { _ in },
         onTranscriptionReady: @escaping (Transcription) -> Void,
         onProcessingCountChanged: @escaping (Int) -> Void,
         preparePlayback: @escaping @Sendable (MeetingRecordingCapture) async throws -> MeetingRecordingOutput = {
@@ -40,14 +44,12 @@ final class MeetingBackgroundProcessor {
         self.meetingRecordingSettlement = meetingRecordingSettlement
         self.transcriptionRepo = transcriptionRepo
         self.conversationRepo = conversationRepo
-        self.llmService = llmService
+        self.ownershipClaimer = ownershipClaimer
+        self.onMeetingProcessing = onMeetingProcessing
+        self.onMeetingFailed = onMeetingFailed
         self.onTranscriptionReady = onTranscriptionReady
         self.onProcessingCountChanged = onProcessingCountChanged
         self.preparePlayback = preparePlayback
-    }
-
-    func updateLLMService(_ service: LLMServiceProtocol?) {
-        self.llmService = service
     }
 
     func testHook_waitForAllJobs() async {
@@ -64,11 +66,11 @@ final class MeetingBackgroundProcessor {
         trigger: TelemetryMeetingOperationTrigger?,
         liveWordCount: Int,
         liveTranscriptLagged: Bool,
-        shouldAutoGenerateTitle: Bool,
         carriedChat: [ChatMessage],
         sourceType: Transcription.SourceType = .meeting
     ) {
         let sessionID = input.sessionID
+        guard jobs[sessionID] == nil else { return }
         adjustCount(by: 1)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -77,7 +79,27 @@ final class MeetingBackgroundProcessor {
                 self.adjustCount(by: -1)
             }
             var preparedOutput: MeetingRecordingOutput?
+            var processingID: UUID?
+            var lease: MeetingFinalizationOwnershipLease?
             do {
+                if sourceType == .meeting {
+                    let row: Transcription
+                    switch input {
+                    case .capture(let capture):
+                        let ownershipClaimer = self.ownershipClaimer
+                        lease = try await Task.detached(priority: .userInitiated) {
+                            try ownershipClaimer.claimFinalizationOwnership(folderURL: capture.folderURL)
+                        }.value
+                        row = capture.makeProcessingTranscription()
+                        let repo = self.transcriptionRepo
+                        try await Task.detached(priority: .userInitiated) { try repo.save(row) }.value
+                    case .prepared(let recording):
+                        row = try await self.transcriptionService.prepareMeetingTranscription(recording: recording)
+                    }
+                    processingID = row.id
+                    self.persistCarriedChat(carriedChat, for: row)
+                    self.onMeetingProcessing()
+                }
                 // The source tracks are already durable. Mixing playback scales
                 // with meeting length, so it must not hold up the next recording.
                 let output: MeetingRecordingOutput
@@ -87,7 +109,14 @@ final class MeetingBackgroundProcessor {
                 }
                 preparedOutput = output
                 var transcription = try await Observability.withOperationContext(operationContext) {
-                    var base = try await self.transcriptionService.transcribeMeeting(recording: output, onProgress: nil)
+                    var base: Transcription
+                    if let processingID {
+                        base = try await self.transcriptionService.finalizeMeetingTranscription(
+                            recording: output, updating: processingID, onProgress: nil
+                        )
+                    } else {
+                        base = try await self.transcriptionService.transcribeMeeting(recording: output, onProgress: nil)
+                    }
                     if sourceType != base.sourceType {
                         // transcribeMeeting has no notion of non-meeting callers
                         // (e.g. voice memos) and always tags .meeting; retag and
@@ -95,21 +124,27 @@ final class MeetingBackgroundProcessor {
                         base.sourceType = sourceType
                         try self.transcriptionRepo.save(base)
                     }
-                    try await self.meetingRecordingSettlement.settleCompletedTranscription(
-                        folderURL: output.folderURL,
-                        transcriptionID: base.id,
-                        sessionID: output.sessionID
-                    )
+                    do {
+                        try await self.meetingRecordingSettlement.settleCompletedTranscription(
+                            folderURL: output.folderURL,
+                            transcriptionID: base.id,
+                            sessionID: output.sessionID
+                        )
+                    } catch {
+                        guard processingID != nil else { throw error }
+                        AudioCaptureDiagnostics.appendAsync(
+                            "meeting_background_settlement_failed session=\(sessionID.uuidString) error_type=\(TelemetryErrorClassifier.classify(error))"
+                        )
+                    }
                     return base
                 }
 
                 transcription = await self.enhanceWithWhisperIfAvailable(transcription, output: output)
 
-                if shouldAutoGenerateTitle {
-                    transcription = await self.autoGenerateTitle(for: transcription)
+                if processingID == nil {
+                    self.persistCarriedChat(carriedChat, for: transcription)
                 }
-
-                self.persistCarriedChat(carriedChat, for: transcription)
+                await self.release(lease)
 
                 self.emitOperation(
                     operationContext: operationContext,
@@ -141,9 +176,27 @@ final class MeetingBackgroundProcessor {
                 AudioCaptureDiagnostics.append(
                     "meeting_background_processing_failed session=\(sessionID.uuidString) error_type=\(TelemetryErrorClassifier.classify(error))"
                 )
-                // The lock file is intentionally NOT deleted on failure
-                // (completeTranscription never ran), so crash recovery offers
-                // this recording on next launch.
+                if let processingID {
+                    let repo = self.transcriptionRepo
+                    do {
+                        try await Task.detached(priority: .utility) {
+                            guard try repo.fetch(id: processingID)?.status == .processing else { return }
+                            try repo.updateStatus(
+                                id: processingID,
+                                status: error is CancellationError ? .cancelled : .error,
+                                errorMessage: error is CancellationError ? nil : error.localizedDescription
+                            )
+                        }.value
+                    } catch {
+                        AudioCaptureDiagnostics.appendAsync(
+                            "meeting_background_status_update_failed session=\(sessionID.uuidString)"
+                        )
+                    }
+                    await self.release(lease)
+                    self.onMeetingFailed(processingID)
+                } else {
+                    await self.release(lease)
+                }
             }
         }
         jobs[sessionID] = task
@@ -169,20 +222,17 @@ final class MeetingBackgroundProcessor {
         }
     }
 
-    private func autoGenerateTitle(for transcription: Transcription) async -> Transcription {
-        guard let llmService else { return transcription }
-        let text = transcription.cleanTranscript ?? transcription.rawTranscript ?? ""
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return transcription }
+    private func release(_ lease: MeetingFinalizationOwnershipLease?) async {
+        guard let lease else { return }
+        let ownershipClaimer = self.ownershipClaimer
         do {
-            let title = try await llmService.generateTitle(transcript: text)
-            guard !title.isEmpty, title != transcription.fileName else { return transcription }
-            try transcriptionRepo.updateFileName(id: transcription.id, fileName: title)
-            var updated = transcription
-            updated.fileName = title
-            updated.derivedTitle = title
-            return updated
+            try await Task.detached(priority: .utility) {
+                try ownershipClaimer.releaseFinalizationOwnership(lease)
+            }.value
         } catch {
-            return transcription
+            AudioCaptureDiagnostics.appendAsync(
+                "meeting_background_release_failed error_type=\(TelemetryErrorClassifier.classify(error))"
+            )
         }
     }
 

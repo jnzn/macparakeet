@@ -2310,6 +2310,17 @@ Presentation additionally requires the queued completion's recording-flow genera
 
 The existing completion handler reads the auto-open preference before presenting the completed transcription. Auto-open takes precedence over notifications, so it adds no completion chime or banner. When the queue reports that the recording flow is not idle (including a newer meeting starting, recording, paused, or stopping), success completion does not select a different meeting, navigate, activate, chime, or notify, regardless of settings; the same-meeting detail and Library still refresh. Quiet completion chimes while foregrounded and adds a silent banner only while backgrounded, subject to system sound and notification permissions. Turning off both toggles silences successful completion, not finalization failures that need a retry. Both settings emit `setting_changed` telemetry and are registered in the settings search index.
 
+In PDX Edition, stopping a meeting releases the recorder once the source tracks
+are saved. A Library row appears while playback and transcription are prepared
+in the background. If either step fails, Retry resumes from the saved audio
+and updates the same row. Live Ask history is attached when the row appears.
+
+Calendar auto-start uses the scheduled event name. A manual or activity-based
+start adopts the name of a single eligible meeting with a posted reminder in
+the current reminder window. An ambiguous or merely overlapping calendar
+match leaves the name available for transcript-based title generation.
+An accepted title survives later speech-engine enhancement.
+
 ### F48: Per-Event Calendar Skip
 
 > Status: **IMPLEMENTED** — ADR-017 Phase 2b / [issue #609](https://github.com/moona3k/macparakeet/issues/609). Design accepted 2026-09-14, then corrected from independent review and implemented. Plan: [`plans/active/2026-09-14-issue-609-calendar-event-skip.md`](../plans/active/2026-09-14-issue-609-calendar-event-skip.md).

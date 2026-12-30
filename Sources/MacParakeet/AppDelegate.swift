@@ -7,6 +7,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Runtime Services
 
     private var appEnvironment: AppEnvironment?
+    private lazy var pdxUpdateController = PDXUpdateController { [weak self] in
+        guard let self, self.appEnvironment != nil else { return true }
+        return self.meetingRecordingFlowCoordinator?.isMeetingRecordingActive == true
+            || self.voiceMemoFlowCoordinator?.isVoiceMemoActive == true
+            || self.dictationFlowCoordinator?.isDictationActive == true
+            || self.menuBarCoordinator.processingCount > 0
+            || !(self.meetingRecordingFlowCoordinator?.queuedMeetingTranscriptionIDs.isEmpty ?? true)
+            || self.transcriptionViewModel.isTranscribing
+            || self.transcriptionViewModel.isBatchActive
+            || self.transcriptionViewModel.isInspectingAudioTracks
+            || self.savedMeetingNotesCoordinator.isPreparingToQuit
+    }
     private var shareStopObserver: NSObjectProtocol?
     private let shareManagementViewModel: ShareManagementViewModel? =
         AppFeatures.isShareLinksAvailable() ? ShareManagementViewModel() : nil
@@ -431,6 +443,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyAppAppearance()
         Task { await SoundManager.shared.dictationSounds.prepareCustomSounds() }
         startEnvironmentSetup()
+        if PDXUpdateController.isConfigured() {
+            menuBarCoordinator.onCheckForUpdates = { [weak self] in
+                self?.pdxUpdateController.checkForUpdates()
+            }
+            pdxUpdateController.start()
+        }
         menuBarCoordinator.setupMainMenu()
         menuBarCoordinator.setMenuBarIconVisible(settingsViewModel.showMenuBarIcon)
         settingsObserverCoordinator.startObserving()

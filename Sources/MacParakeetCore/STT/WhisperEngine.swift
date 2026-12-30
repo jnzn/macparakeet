@@ -406,15 +406,14 @@ public actor WhisperEngine: STTTranscribing {
         return DecodingOptions(
             language: resolvedLanguage,
             usePrefillPrompt: resolvedLanguage != nil,
-            // detectLanguage on silence can mis-lock onto Russian on the opening
-            // silent chunk — knownHallucinationPhrases is the reliable guard since
-            // noSpeechProb is always 0.0 in WhisperKit 0.18.0.
+            // Use language detection only when the user has not selected one.
+            // Keep the short hallucination filter alongside WhisperKit's silence threshold.
             detectLanguage: resolvedLanguage == nil,
             wordTimestamps: true,
             compressionRatioThreshold: 2.4,
             logProbThreshold: -1.0,
             firstTokenLogProbThreshold: -1.5,
-            noSpeechThreshold: 0.6   // non-functional until WK implements noSpeechProb
+            noSpeechThreshold: 0.6
         )
     }
 
@@ -422,7 +421,7 @@ public actor WhisperEngine: STTTranscribing {
         _ whisperKit: WhisperKit,
         audioPath: String,
         requestedLanguage: String?,
-        callback: TranscriptionCallback
+        callback: @escaping TranscriptionCallback
     ) async throws -> TranscriptionResult {
         let result = try await transcribeWithWhisperKit(
             whisperKit,
@@ -447,7 +446,7 @@ public actor WhisperEngine: STTTranscribing {
         _ whisperKit: WhisperKit,
         audioArray: [Float],
         requestedLanguage: String?,
-        callback: TranscriptionCallback
+        callback: @escaping TranscriptionCallback
     ) async throws -> TranscriptionResult {
         let result = try await transcribeWithWhisperKit(
             whisperKit,
@@ -472,7 +471,7 @@ public actor WhisperEngine: STTTranscribing {
         _ whisperKit: WhisperKit,
         audioPaths: [String],
         decodeOptions: DecodingOptions,
-        callback: TranscriptionCallback
+        callback: @escaping TranscriptionCallback
     ) async throws -> TranscriptionResult {
         let results = try await ANEInferenceGate.shared.withExclusiveAccess {
             await whisperKit.transcribeWithResults(
@@ -494,7 +493,7 @@ public actor WhisperEngine: STTTranscribing {
         _ whisperKit: WhisperKit,
         audioArray: [Float],
         decodeOptions: DecodingOptions,
-        callback: TranscriptionCallback
+        callback: @escaping TranscriptionCallback
     ) async throws -> TranscriptionResult {
         let partialResults = try await ANEInferenceGate.shared.withExclusiveAccess {
             try await whisperKit.transcribe(

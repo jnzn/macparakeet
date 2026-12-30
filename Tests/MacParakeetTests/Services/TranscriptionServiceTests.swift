@@ -2534,7 +2534,7 @@ final class TranscriptionServiceTests: XCTestCase {
             words: timestampedWords(from: transcript)
         ))
         let llm = MockLLMService()
-        let generatedTitle = "Plan for the next phase of the 2027 rollout"
+        let generatedTitle = "Meeting May Hiring Plan"
         llm.summarizeResult = generatedTitle
         let service = TranscriptionService(
             audioProcessor: mockAudio,
@@ -2557,6 +2557,12 @@ final class TranscriptionServiceTests: XCTestCase {
         XCTAssertEqual(llm.summarizeCallCount, 1)
         XCTAssertEqual(llm.lastSummaryTranscript, transcript)
         XCTAssertTrue(llm.lastSummarySystemPrompt?.contains("Generate a concise title") ?? false)
+
+        llm.summarizeResult = "A different title"
+        let enhanced = try await service.retranscribeMeeting(existing: result, recording: recording)
+        XCTAssertEqual(enhanced.fileName, generatedTitle)
+        XCTAssertEqual(enhanced.derivedTitle, generatedTitle)
+        XCTAssertEqual(llm.summarizeCallCount, 1)
     }
 
     func testTranscribeMeetingSkipsAutoTitleWhenSettingDisabled() async throws {

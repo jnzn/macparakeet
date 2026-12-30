@@ -166,7 +166,6 @@ final class VoiceMemoFlowCoordinator {
                     trigger: nil,
                     liveWordCount: liveWordCount,
                     liveTranscriptLagged: false,
-                    shouldAutoGenerateTitle: false,
                     carriedChat: carriedChat,
                     sourceType: .voiceMemo
                 )

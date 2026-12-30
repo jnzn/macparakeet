@@ -273,7 +273,6 @@ final class MeetingRecordingFlowCoordinator {
     /// AppEnvironmentConfigurer.refreshLLMAvailability does for the singleton chat VM.
     func updateLLMService(_ service: LLMServiceProtocol?) {
         self.llmService = service
-        backgroundProcessor.updateLLMService(service)
         panelViewModel?.chatViewModel.updateLLMService(service)
     }
 
@@ -283,10 +282,9 @@ final class MeetingRecordingFlowCoordinator {
     /// which sets this and re-enters `toggleRecording`.
     private var pendingTrigger: TelemetryMeetingRecordingTrigger?
 
-    /// Pre-set title for the *next* `.startRecording` effect. Calendar-driven
-    /// starts also set `pendingCalendarEventSnapshot`. Manual / hotkey starts
-    /// set only the trigger and, when the latest calendar poll overlaps now,
-    /// a probable snapshot; they still fall back to the date-based title.
+    /// Title for the next recording. A start tied to a calendar event or an
+    /// unambiguous posted reminder adopts the scheduled title. A probable
+    /// overlap is stored as context and leaves title generation available.
     private var pendingTitle: String?
     private var pendingStartContext: MeetingStartContext?
     private var pendingCalendarEventSnapshot: MeetingCalendarSnapshot?
@@ -397,13 +395,13 @@ final class MeetingRecordingFlowCoordinator {
         let sourceMode = meetingAudioSourceModeProvider()
         pendingLivePanelPresentation = presentLivePanelWhenReady
         pendingTrigger = resolvedTrigger
-        pendingTitle = title
-        pendingAudioSourceMode = sourceMode
-        pendingStartContext = makeStartContext(trigger: resolvedTrigger, sourceMode: sourceMode)
-        pendingCalendarEventSnapshot =
-            (resolvedTrigger != .calendarAutoStart && title == nil)
+        let calendarSnapshot = (resolvedTrigger != .calendarAutoStart && title == nil)
             ? probableCalendarSnapshotProvider()
             : nil
+        pendingTitle = title ?? (calendarSnapshot?.confidence == .confirmed ? calendarSnapshot?.title : nil)
+        pendingAudioSourceMode = sourceMode
+        pendingStartContext = makeStartContext(trigger: resolvedTrigger, sourceMode: sourceMode)
+        pendingCalendarEventSnapshot = calendarSnapshot
         currentMeetingOperationContext = ObservabilityOperationContext()
         sendEvent(.startRequested)
         return stateMachine.generation
@@ -966,9 +964,6 @@ final class MeetingRecordingFlowCoordinator {
             let operationContext = currentMeetingOperationContext ?? ObservabilityOperationContext()
             currentMeetingOperationContext = operationContext
             let trigger = currentMeetingTrigger
-            // Manual / hotkey meetings have no preset title, so auto-title them.
-            // Calendar-driven meetings already carry the event title — keep it.
-            let shouldAutoGenerateTitle = trigger != .calendarAutoStart
             stopPillPolling()
             stopTranscriptObservation()
             stopSpeechWarmUpObservation()
@@ -1002,7 +997,6 @@ final class MeetingRecordingFlowCoordinator {
                         trigger: trigger,
                         liveWordCount: liveWordCount,
                         liveTranscriptLagged: liveTranscriptLagged,
-                        shouldAutoGenerateTitle: shouldAutoGenerateTitle,
                         carriedChat: carriedChat
                     )
                     self.currentMeetingOperationContext = nil

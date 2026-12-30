@@ -387,11 +387,25 @@ final class AppEnvironmentConfigurer {
             meetingRecordingSettlement: env.meetingRecordingSettlement,
             transcriptionRepo: env.transcriptionRepo,
             conversationRepo: env.chatConversationRepo,
-            llmService: hasLLMConfig ? env.llmService : nil,
+            ownershipClaimer: env.meetingRecordingLockFileStore,
+            onMeetingProcessing: { [weak self] in
+                self?.libraryViewModel.loadTranscriptions()
+                self?.meetingsWorkspaceViewModel.refreshRecentMeetings()
+            },
+            onMeetingFailed: { [weak self] id in
+                self?.transcriptionViewModel.refreshCurrentTranscriptionIfMatching(id: id)
+                self?.libraryViewModel.loadTranscriptions()
+                self?.meetingsWorkspaceViewModel.refreshRecentMeetings()
+                TranscriptionCompletionPresenter.presentNotification(
+                    TranscriptionCompletionNotifier.meetingNeedsRetryContent()
+                )
+            },
             onTranscriptionReady: { [weak self] transcription in
                 guard let self else { return }
+                self.transcriptionViewModel.refreshCurrentTranscriptionIfMatching(id: transcription.id)
                 self.transcriptionViewModel.presentCompletedTranscription(transcription, autoSave: true)
                 self.libraryViewModel.loadTranscriptions()
+                self.meetingsWorkspaceViewModel.refreshRecentMeetings()
                 // A backgrounded meeting can finish while the user is recording
                 // (or doing) something else. Don't yank focus to it — it just
                 // appears in the Library. Only navigate when nothing is active.

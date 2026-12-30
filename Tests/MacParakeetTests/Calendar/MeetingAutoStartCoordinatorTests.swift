@@ -676,6 +676,9 @@ final class MeetingAutoStartCoordinatorTests: XCTestCase {
         XCTAssertEqual(delivery.posted.count, 1)
         XCTAssertEqual(delivery.posted.first?.identifier, "macparakeet.calendar.\(meeting.id)")
         XCTAssertTrue(coordinator.testHook_isReminded(meeting))
+        let snapshot = coordinator.testHook_probableSnapshotForManualStart(now: meeting.startTime)
+        XCTAssertEqual(snapshot?.confidence, .confirmed)
+        XCTAssertEqual(snapshot?.title, meeting.title)
     }
 
     func testSkipDuringReminderAuthWaitDoesNotPost() async {

@@ -23,6 +23,7 @@ let streamingMarkdownPackageDependencies: [Package.Dependency] = skipStreamingMa
 ]
 
 let packageDependencies: [Package.Dependency] = [
+    .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.1"),
     // GRDB for SQLite (dictation history + transcription records)
     .package(url: "https://github.com/groue/GRDB.swift", from: "7.0.0"),
     // FluidAudio for Parakeet, Nemotron, and Cohere STT plus offline speaker
@@ -39,10 +40,9 @@ let packageDependencies: [Package.Dependency] = [
     // FluidAudio's Swift module exposes yyjson under current Xcode/Swift.
     .package(url: "https://github.com/ibireme/yyjson.git", exact: "0.12.0"),
     // WhisperKit for multilingual STT fallback (Korean + 95 other languages).
-    // Argmax is not Swift 6 language-mode clean yet, so CI can omit this package
-    // as a target dependency for the first-party Swift 6 syntax/concurrency
-    // compile check without removing its lockfile pins.
-    .package(url: "https://github.com/argmaxinc/argmax-oss-swift", exact: "0.18.0")
+    // The first-party Swift 6 check can omit this package and the Markdown
+    // renderer. Normal builds use the pinned Argmax runtime.
+    .package(url: "https://github.com/argmaxinc/argmax-oss-swift", exact: "1.2.0")
 ] + streamingMarkdownPackageDependencies + (enableMLXLocalLLM ? [
     // Opt-in only. mlx-swift-lm currently needs Swift tools 6.1 and Xcode-built
     // Metal shaders, so plain `swift build` / `swift test` / CI must not resolve it.
@@ -50,9 +50,7 @@ let packageDependencies: [Package.Dependency] = [
     // Direct pin holds mlx-swift-lm's transitive MLX dependency at 0.31.4; the
     // resolver would otherwise pick 0.31.6, which requires Swift tools 6.3.
     .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.31.4"),
-    // Only the Tokenizers product is used (local-directory tokenizer loading).
-    // Held to 1.1.x because argmax-oss-swift (WhisperKit) cannot resolve
-    // alongside swift-transformers 1.3 in the gated dependency graph.
+    // Only the optional MLX engine uses the Tokenizers product directly.
     .package(url: "https://github.com/huggingface/swift-transformers", "1.1.6" ..< "1.2.0"),
 ] : [])
 
@@ -77,6 +75,7 @@ let streamingMarkdownTargetDependencies: [Target.Dependency] = skipStreamingMark
     .product(name: "SwiftStreamingMarkdown", package: "SwiftStreamingMarkdown")
 ]
 let appDependencies: [Target.Dependency] = [
+    .product(name: "Sparkle", package: "Sparkle"),
     "MacParakeetCore",
     "MacParakeetViewModels",
 ] + streamingMarkdownTargetDependencies + (enableMLXLocalLLM ? [

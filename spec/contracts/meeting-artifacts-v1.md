@@ -308,7 +308,9 @@ enables playback/export only when the playback file exists. Final-transcription
 admission replaces unknown duration with the probed result after preflight. If
 preflight fails, duration may remain unknown even with ready playback, so Retry
 conservatively repeats preparation. Elapsed capture time is not a placeholder
-playback duration. No new DB status or artifact schema is required.
+playback duration. PDX persists that row before mixing, while the background
+job owns the capture's finalization lease. A failed job keeps the source tracks
+and the same row ID for Retry. No new DB status or artifact schema is required.
 
 Once final transcription is admitted, meeting `durationMs` is the probed duration of the decodable
 `meeting-playback.m4a` artifact. Normal finalization keeps it equal to

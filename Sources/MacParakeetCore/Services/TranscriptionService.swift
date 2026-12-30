@@ -2304,7 +2304,14 @@ public actor TranscriptionService:
         }
 
         let derivationSource = transcription.cleanTranscript ?? transcription.rawTranscript
-        transcription.derivedTitle = TitleDeriver.derive(from: derivationSource) ?? ""
+        // A previously accepted AI title is stored in both fields. Preserve it
+        // across the optional Whisper pass, even if its wording resembles a fallback.
+        let hasGeneratedMeetingTitle = source == .meeting
+            && !transcription.fileName.isEmpty
+            && transcription.derivedTitle == transcription.fileName
+        if !hasGeneratedMeetingTitle {
+            transcription.derivedTitle = TitleDeriver.derive(from: derivationSource) ?? ""
+        }
         transcription.derivedSnippet = SnippetDeriver.derive(
             from: derivationSource,
             excluding: transcription.derivedTitle
@@ -2323,7 +2330,7 @@ public actor TranscriptionService:
         // A probable calendar match does not name a manual recording. Protect
         // confirmed calendar names only when the recording actually uses that title.
         let calendarTitle = Transcription.normalizedTitleOverride(from: transcription.calendarEventSnapshot?.title)
-        if persistResult, source == .meeting,
+        if persistResult, source == .meeting, !hasGeneratedMeetingTitle,
            transcription.normalizedTitleOverride == nil,
            (transcription.calendarEventSnapshot?.confidence != .confirmed
             || calendarTitle != Transcription.normalizedTitleOverride(from: transcription.fileName)),

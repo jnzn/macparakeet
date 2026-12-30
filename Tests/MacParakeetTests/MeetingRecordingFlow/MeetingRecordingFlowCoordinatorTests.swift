@@ -20,7 +20,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         super.tearDown()
     }
 
-    func testStopFreesTheRecorderBeforePlaybackIsPrepared() async throws {
+    func testStopPublishesRetryableRecordingWithoutWaitingForPlayback() async throws {
         let output = makeRecordingOutput()
         defer { try? FileManager.default.removeItem(at: output.folderURL) }
         let lock = MeetingRecordingLockFile(
@@ -28,8 +28,12 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
             state: .awaitingTranscription, folderURL: output.folderURL
         )
         try MeetingRecordingLockFileStore().write(lock, folderURL: output.folderURL)
+        let metadata = MeetingRecordingMetadata(sourceAlignment: output.sourceAlignment)
+        try MeetingRecordingMetadataStore.save(metadata, folderURL: output.folderURL)
+        let microphoneURL = MeetingArtifactAudioFileNames.resolveRawMicrophoneURL(in: output.folderURL).url
+        try Data("retained microphone track".utf8).write(to: microphoneURL)
         let capture = MeetingRecordingCapture(
-            lock: lock, metadata: MeetingRecordingMetadata(sourceAlignment: output.sourceAlignment),
+            lock: lock, metadata: metadata,
             folderURL: output.folderURL, microphoneAudioURL: output.microphoneAudioURL,
             systemAudioURL: output.systemAudioURL
         )
@@ -52,10 +56,16 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
                 preparePlayback: { _ in
                     playbackEntered.fulfill()
                     for await _ in release { break }
-                    return output
+                    throw FlowTestError.finalizationFailed
                 }
             ),
             pillViewModel: MeetingRecordingPillViewModel(), meetingRecordingSettlement: harness.settlement,
+            meetingTranscriptionQueue: MeetingTranscriptionQueue(
+                transcriptionService: transcriptionService,
+                transcriptionRepo: harness.transcriptionRepo,
+                meetingRecordingSettlement: harness.settlement,
+                preparePlayback: { _ in output }
+            ),
             onMenuBarIconUpdate: { _ in }, onTranscriptionReady: { _ in }
         )
         coordinator.testHook_enterRecording()
@@ -65,8 +75,21 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         await fulfillment(of: [playbackEntered], timeout: 5)
 
         XCTAssertEqual(coordinator.testHook_state, .idle, "A long mix must not block the next recording")
+        let processing = try XCTUnwrap(harness.transcriptionRepo.transcriptions.first)
+        XCTAssertEqual(processing.status, .processing)
+        XCTAssertNil(processing.durationMs)
+
         continuation.yield(())
         await coordinator.testHook_waitForBackgroundProcessing()
+        let failed = try XCTUnwrap(harness.transcriptionRepo.fetch(id: processing.id))
+        XCTAssertEqual(failed.status, .error)
+        XCTAssertTrue(MeetingAudioFile.canRetryFinalization(for: failed))
+        XCTAssertTrue(harness.lockStore.deletes.isEmpty)
+
+        try await coordinator.retryMeetingFinalization(failed)
+        await coordinator.testHook_waitForMeetingTranscriptionQueue()
+        XCTAssertEqual(harness.transcriptionRepo.transcriptions.map(\.id), [processing.id])
+        XCTAssertEqual(try harness.transcriptionRepo.fetch(id: processing.id)?.status, .completed)
     }
 
     func testURLStopWaitsForStartBeforeSessionExistsThenSavesExactlyOnce() async throws {
@@ -355,7 +378,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let output = makeRecordingOutput()
         let recordingService = MeetingRecordingServiceSpy(output: output)
         let transcriptionService = MockTranscriptionService()
-        await transcriptionService.holdTranscribeMeeting()
+        await transcriptionService.holdMeetingFinalization()
         let completedTranscription = Transcription(
             fileName: output.displayName,
             filePath: output.mixedAudioURL.path,
@@ -403,13 +426,12 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         XCTAssertTrue(readyTranscriptions.isEmpty)
         XCTAssertTrue(settlementHarness.lockStore.deletes.isEmpty)
 
-        await transcriptionService.releaseTranscribeMeeting()
+        await transcriptionService.releaseMeetingFinalization()
         await coordinator.testHook_waitForBackgroundProcessing()
 
         let transcriptionSnapshot = await transcriptionService.meetingFlowSnapshot()
-        XCTAssertEqual(transcriptionSnapshot.transcribeCallCount, 1)
-        XCTAssertEqual(transcriptionSnapshot.prepareMeetingCallCount, 0)
-        XCTAssertEqual(transcriptionSnapshot.finalizeMeetingCallCount, 0)
+        XCTAssertEqual(transcriptionSnapshot.finalizeMeetingCallCount, 1)
+        XCTAssertEqual(transcriptionSnapshot.prepareMeetingCallCount, 1)
         XCTAssertEqual(readyTranscriptions.map(\.filePath), [completedTranscription.filePath])
         XCTAssertEqual(settlementHarness.lockStore.deletes, [output.folderURL])
 
@@ -489,15 +511,11 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         )
     }
 
-    /// Unlike the old queue-based flow, a background-processor failure is not
-    /// surfaced as a retryable row + in-app notification: the lock file is
-    /// deliberately left in place so crash recovery offers the recording
-    /// again on next launch (see `MeetingBackgroundProcessor.process`).
-    func testNormalStopTranscriptionFailureLeavesLockForCrashRecovery() async throws {
+    func testNormalStopTranscriptionFailureKeepsRetryableRowAndLock() async throws {
         let output = makeRecordingOutput()
         let recordingService = MeetingRecordingServiceSpy(output: output)
         let transcriptionService = MockTranscriptionService()
-        await transcriptionService.configure(error: FlowTestError.finalizationFailed)
+        await transcriptionService.configureMeetingFinalization(error: FlowTestError.finalizationFailed)
         let settlementHarness = await makeSettlementHarness(transcriptionService: transcriptionService)
 
         var readyTranscriptions: [Transcription] = []
@@ -530,7 +548,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         await coordinator.testHook_waitForBackgroundProcessing()
 
         let rows = try settlementHarness.transcriptionRepo.fetchAll(limit: nil)
-        XCTAssertTrue(rows.isEmpty)
+        XCTAssertEqual(rows.map(\.status), [.error])
         XCTAssertTrue(readyTranscriptions.isEmpty)
         XCTAssertTrue(settlementHarness.lockStore.deletes.isEmpty)
 
@@ -801,7 +819,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let transcriptionSnapshot = await transcriptionService.meetingFlowSnapshot()
         XCTAssertEqual(coordinator.testHook_state, .idle)
         XCTAssertEqual(recordingSnapshot.stopCallCount, 1)
-        XCTAssertEqual(transcriptionSnapshot.transcribeCallCount, 1)
+        XCTAssertEqual(transcriptionSnapshot.finalizeMeetingCallCount, 1)
     }
 
     func testSuspendedStartKeepsCaptureControlsInactiveUntilAcceptedSuccess() async throws {
@@ -1180,7 +1198,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let transcriptionSnapshot = await transcriptionService.meetingFlowSnapshot()
         XCTAssertEqual(coordinator.testHook_state, .idle)
         XCTAssertEqual(recordingSnapshot.stopCallCount, 1)
-        XCTAssertEqual(transcriptionSnapshot.transcribeCallCount, 1)
+        XCTAssertEqual(transcriptionSnapshot.finalizeMeetingCallCount, 1)
     }
 
     func testPollingSnapshotBeforePauseCannotRestoreRecordingState() async throws {
@@ -1414,7 +1432,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let output = makeRecordingOutput()
         let recordingService = MeetingRecordingServiceSpy(output: output)
         let transcriptionService = MockTranscriptionService()
-        await transcriptionService.holdTranscribeMeeting()
+        await transcriptionService.holdMeetingFinalization()
         let settlementHarness = await makeSettlementHarness(transcriptionService: transcriptionService)
         let pillViewModel = MeetingRecordingPillViewModel()
 
@@ -1455,7 +1473,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.testHook_state, .recording)
         XCTAssertEqual(recordingSnapshot.startCallCount, 1)
 
-        await transcriptionService.releaseTranscribeMeeting()
+        await transcriptionService.releaseMeetingFinalization()
         await coordinator.testHook_waitForBackgroundProcessing()
 
         // The core concurrency guarantee: the still-recording next meeting is
@@ -1481,7 +1499,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let secondOutput = makeRecordingOutput()
         let recordingService = MeetingRecordingServiceSpy(output: firstOutput)
         let transcriptionService = MockTranscriptionService()
-        await transcriptionService.holdTranscribeMeeting()
+        await transcriptionService.holdMeetingFinalization()
         let settlementHarness = await makeSettlementHarness(transcriptionService: transcriptionService)
         let pillViewModel = MeetingRecordingPillViewModel()
         var completedTranscriptions: [Transcription] = []
@@ -1519,7 +1537,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.testHook_state, .idle)
         XCTAssertTrue(completedTranscriptions.isEmpty)
 
-        await transcriptionService.releaseTranscribeMeeting()
+        await transcriptionService.releaseMeetingFinalization()
         await coordinator.testHook_waitForBackgroundProcessing()
 
         XCTAssertEqual(
@@ -1538,8 +1556,8 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         )
     }
 
-    func testManualStartPassesProbableCalendarSnapshotWithoutChangingTitle() async throws {
-        let expectedSnapshot = MeetingCalendarSnapshot(
+    func testManualStartAdoptsCalendarTitleOnlyForConfirmedSnapshot() async throws {
+        var expectedSnapshot = MeetingCalendarSnapshot(
             confidence: .probable,
             eventIdentifier: "evt-manual",
             externalId: "external-manual",
@@ -1551,32 +1569,36 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
             meetingURL: "https://zoom.us/j/123456789",
             meetingService: "Zoom"
         )
-        let recordingService = MeetingRecordingServiceSpy(output: makeRecordingOutput())
-        let coordinator = MeetingRecordingFlowCoordinator(
-            meetingRecordingService: recordingService,
-            transcriptionService: MockTranscriptionService(),
-            permissionService: MockPermissionService(),
-            transcriptionRepo: MockTranscriptionRepository(),
-            conversationRepo: MockChatConversationRepository(),
-            quickPromptRepo: NoOpQuickPromptRepository(),
-            configStore: NoOpLLMConfigStore(),
-            probableCalendarSnapshotProvider: { expectedSnapshot },
-            llmService: nil,
-            backgroundProcessor: makeBackgroundProcessor(),
-            pillViewModel: MeetingRecordingPillViewModel(),
-            meetingRecordingSettlement: makeSettlement(),
-            onMenuBarIconUpdate: { _ in },
-            onTranscriptionReady: { _ in }
-        )
+        for confidence: MeetingCalendarSnapshot.Confidence in [.probable, .confirmed] {
+            expectedSnapshot.confidence = confidence
+            let startSnapshot = expectedSnapshot
+            let recordingService = MeetingRecordingServiceSpy(output: makeRecordingOutput())
+            let coordinator = MeetingRecordingFlowCoordinator(
+                meetingRecordingService: recordingService,
+                transcriptionService: MockTranscriptionService(),
+                permissionService: MockPermissionService(),
+                transcriptionRepo: MockTranscriptionRepository(),
+                conversationRepo: MockChatConversationRepository(),
+                quickPromptRepo: NoOpQuickPromptRepository(),
+                configStore: NoOpLLMConfigStore(),
+                probableCalendarSnapshotProvider: { startSnapshot },
+                llmService: nil,
+                backgroundProcessor: makeBackgroundProcessor(),
+                pillViewModel: MeetingRecordingPillViewModel(),
+                meetingRecordingSettlement: makeSettlement(),
+                onMenuBarIconUpdate: { _ in },
+                onTranscriptionReady: { _ in }
+            )
 
-        XCTAssertNotNil(coordinator.startRecording(trigger: .manual))
-        await coordinator.testHook_waitForActionTask()
+            XCTAssertNotNil(coordinator.startRecording(trigger: .manual))
+            await coordinator.testHook_waitForActionTask()
 
-        let snapshot = await recordingService.snapshot()
-        XCTAssertEqual(snapshot.startCallCount, 1)
-        XCTAssertEqual(snapshot.startTitles.count, 1)
-        XCTAssertNil(snapshot.startTitles[0])
-        XCTAssertEqual(snapshot.calendarEventSnapshots.first ?? nil, expectedSnapshot)
+            let snapshot = await recordingService.snapshot()
+            XCTAssertEqual(snapshot.startCallCount, 1)
+            XCTAssertEqual(snapshot.startTitles.count, 1)
+            XCTAssertEqual(snapshot.startTitles[0], confidence == .confirmed ? expectedSnapshot.title : nil)
+            XCTAssertEqual(snapshot.calendarEventSnapshots.first ?? nil, expectedSnapshot)
+        }
     }
 
     func testHotkeyStartUsesLateAssignedProbableCalendarSnapshotProvider() async throws {
@@ -1661,7 +1683,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         let output = makeRecordingOutput()
         let recordingService = MeetingRecordingServiceSpy(output: output)
         let transcriptionService = MockTranscriptionService()
-        await transcriptionService.holdTranscribeMeeting()
+        await transcriptionService.holdMeetingFinalization()
         let completedTranscription = Transcription(
             fileName: output.displayName,
             filePath: output.mixedAudioURL.path,
@@ -1714,9 +1736,7 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(coordinator.testHook_state, .idle)
         XCTAssertNil(coordinator.testHook_panelChatViewModel)
-        XCTAssertTrue(conversationRepo.conversations.isEmpty)
-
-        await transcriptionService.releaseTranscribeMeeting()
+        await transcriptionService.releaseMeetingFinalization()
         await coordinator.testHook_waitForBackgroundProcessing()
 
         XCTAssertEqual(conversationRepo.conversations.count, 1)
@@ -1728,10 +1748,10 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
                 ChatMessage(role: .user, content: "What did I miss?"),
                 ChatMessage(role: .assistant, content: "Answer saved"),
             ])
-        XCTAssertEqual(savedConversation.transcriptionId, completedTranscription.id)
+        XCTAssertEqual(savedConversation.transcriptionId, settlementHarness.transcriptionRepo.transcriptions.first?.id)
 
         let transcriptionSnapshot = await transcriptionService.meetingFlowSnapshot()
-        XCTAssertEqual(transcriptionSnapshot.transcribeCallCount, 1)
+        XCTAssertEqual(transcriptionSnapshot.finalizeMeetingCallCount, 1)
         XCTAssertEqual(settlementHarness.lockStore.deletes, [output.folderURL])
     }
 
@@ -2210,7 +2230,6 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
         meetingRecordingSettlement: MeetingRecordingSettlement? = nil,
         transcriptionRepo: TranscriptionRepositoryProtocol? = nil,
         conversationRepo: ChatConversationRepositoryProtocol? = nil,
-        llmService: LLMServiceProtocol? = nil,
         onTranscriptionReady: @escaping (Transcription) -> Void = { _ in },
         preparePlayback: @escaping @Sendable (MeetingRecordingCapture) async throws -> MeetingRecordingOutput = {
             try await $0.preparePlayback()
@@ -2221,7 +2240,6 @@ final class MeetingRecordingFlowCoordinatorTests: XCTestCase {
             meetingRecordingSettlement: meetingRecordingSettlement ?? makeSettlement(),
             transcriptionRepo: transcriptionRepo ?? MockTranscriptionRepository(),
             conversationRepo: conversationRepo ?? MockChatConversationRepository(),
-            llmService: llmService,
             onTranscriptionReady: onTranscriptionReady,
             onProcessingCountChanged: { _ in },
             preparePlayback: preparePlayback

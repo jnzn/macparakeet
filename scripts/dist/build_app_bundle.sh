@@ -33,6 +33,7 @@ set -euo pipefail
 #   BUNDLE_NODE        (default: 1) bundle Node runtime for yt-dlp
 #   NODE_VERSION       (default: 24.13.1) Node version used when downloading
 #   BUNDLE_MEETING_ECHO_ASSETS (default: 1 when required or echo library/model paths are set, else 0)
+#   BUNDLE_LOCAL_PROFILE_SEED (default: 1) include the local profile seed if present
 #   REQUIRE_MEETING_ECHO_ASSETS (default: 0) fail if echo assets are not bundled
 #   MACPARAKEET_MEETING_ECHO_AUTO_PREPARE (default: 1) build/download pinned default echo assets when paths are unset
 #   MACPARAKEET_MEETING_ECHO_ASSETS_DIR (default: .build/meeting-echo-assets) prepared asset output/cache
@@ -246,6 +247,30 @@ build_xcodebuild
 echo "[2/4] Assembling app bundle…"
 
 copy_cli_binary
+
+# Embed the linked framework, preserving its versioned symlinks. Xcode may
+# place the framework directly in Products/Release or in PackageFrameworks.
+SPARKLE_PRODUCTS="$XCODE_DERIVED_DATA"
+if [[ "$UNIVERSAL" == "1" ]]; then
+  SPARKLE_PRODUCTS="$XCODE_DERIVED_DATA-arm64"
+fi
+SPARKLE_FW="$SPARKLE_PRODUCTS/Build/Products/Release/PackageFrameworks/Sparkle.framework"
+if [[ ! -d "$SPARKLE_FW" ]]; then
+  SPARKLE_FW="$SPARKLE_PRODUCTS/Build/Products/Release/Sparkle.framework"
+fi
+if [[ ! -d "$SPARKLE_FW" ]]; then
+  SPARKLE_FW="$ROOT_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+fi
+if [[ ! -d "$SPARKLE_FW" ]]; then
+  echo "Error: Sparkle.framework was not found in the Release products." >&2
+  exit 1
+fi
+cp -RH "$SPARKLE_FW" "$FRAMEWORKS_DIR/"
+BINARY="$MACOS_DIR/$APP_NAME"
+BINARY_HEADERS="$(xcrun llvm-objdump --macho --private-headers "$BINARY")"
+if ! awk '$1 == "path" && $2 == "@executable_path/../Frameworks" { found=1 } END { exit !found }' <<< "$BINARY_HEADERS"; then
+  install_name_tool -add_rpath '@executable_path/../Frameworks' "$BINARY"
+fi
 
 # Bundle FFmpeg (required at runtime for media demux/conversion).
 #
@@ -590,7 +615,9 @@ fi
 # present. Gitignored (seeds/*.local.json), so public/CI builds ship nothing
 # here and the app falls back to the 3 generic AppProfile.defaults.
 PROFILE_SEED_SRC="$ROOT_DIR/seeds/app-profiles.local.json"
-if [[ -f "$PROFILE_SEED_SRC" ]]; then
+if [[ "${BUNDLE_LOCAL_PROFILE_SEED:-1}" == "0" ]]; then
+  echo "Shipping generic app profiles."
+elif [[ -f "$PROFILE_SEED_SRC" ]]; then
   mkdir -p "$RESOURCES_DIR/ProfileSeeds"
   cp "$PROFILE_SEED_SRC" "$RESOURCES_DIR/ProfileSeeds/app-profiles.json"
   echo "Bundled app-profile seed: $RESOURCES_DIR/ProfileSeeds/app-profiles.json"
@@ -720,6 +747,18 @@ $(printf "%b" "$LICENSING_PLIST")
 </dict>
 </plist>
 EOF
+
+if [[ "$BUNDLE_ID" == "com.macparakeet.pdx" ]]; then
+  /usr/libexec/PlistBuddy \
+    -c "Add :SUFeedURL string https://raw.githubusercontent.com/jnzn/macparakeet/pdx-updates/appcast.xml" \
+    -c "Add :SUPublicEDKey string PxbN755kaQ+E60WseqnIZvrwB2cU2hMfgrtU21hKkxY=" \
+    -c "Add :SURequireSignedFeed bool true" \
+    -c "Add :SUVerifyUpdateBeforeExtraction bool true" \
+    -c "Add :SURequireFeedBundleIdentifier bool true" \
+    -c "Add :SUEnableAutomaticChecks bool true" \
+    -c "Add :SUAllowsAutomaticUpdates bool false" \
+    "$INFO_PLIST"
+fi
 
 # Archive dSYM for crash symbolication.
 #

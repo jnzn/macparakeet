@@ -71,6 +71,7 @@ final class MeetingAutoStartCoordinator {
     private var pollAgainRequested = false
 
     private var remindedEventIds: Set<String> = []
+    private var postedReminderEventIds: Set<String> = []
     private var countdownShownEventIds: Set<String> = []
     private var countdownOwningEvent: CalendarEvent?
     private var latestPolledEvents: [CalendarEvent] = []
@@ -550,11 +551,26 @@ final class MeetingAutoStartCoordinator {
             return nil
         }
 
-        let overlapping = MeetingMonitor.candidates(
+        let candidates = MeetingMonitor.candidates(
             events: latestPolledEvents,
             config: currentConfig(mode: settingsViewModel.calendarAutoStartMode)
         )
-        .map(\.event)
+        let reminderWindowEnd = now.addingTimeInterval(Double(settingsViewModel.calendarReminderMinutes) * 60)
+        let remindedMeetings = candidates.filter { candidate in
+            let event = candidate.event
+            return !candidate.isSkipped
+                && event.isMeeting
+                && event.userStatus != .pending
+                && event.startTime <= reminderWindowEnd
+                && event.endTime >= now
+                && postedReminderEventIds.contains(event.dedupeKey)
+                && Transcription.normalizedTitleOverride(from: event.title) != nil
+        }
+        if remindedMeetings.count == 1, let event = remindedMeetings.first?.event {
+            return MeetingCalendarSnapshot(event: event, confidence: .confirmed, capturedAt: now)
+        }
+
+        let overlapping = candidates.map(\.event)
         .filter { event in
             event.startTime <= now
                 && event.endTime >= now
@@ -683,6 +699,7 @@ private extension MeetingAutoStartCoordinator {
             } else {
                 try await UNUserNotificationCenter.current().add(request)
             }
+            postedReminderEventIds.insert(event.dedupeKey)
             Telemetry.send(.calendarReminderShown(
                 mode: mode.rawValue,
                 leadMinutes: leadMinutes,
@@ -719,6 +736,7 @@ private extension MeetingAutoStartCoordinator {
         guard let events = try? await calendarService.fetchUpcomingEvents(days: 7) else { return }
         let liveIds = Set(events.map(\.dedupeKey))
         remindedEventIds.formIntersection(liveIds)
+        postedReminderEventIds.formIntersection(liveIds)
         countdownShownEventIds.formIntersection(liveIds)
     }
 }
